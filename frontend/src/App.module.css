@@ -64,7 +64,15 @@
 .markdown p { margin-bottom: 12px; }
 .markdown ul, .markdown ol { padding-left: 24px; }
 .markdown pre { overflow-x: auto; }
-.markdown table { display: block; max-width: 100%; overflow-x: auto; }
+.markdown table { display: block; width: max-content; min-width: 100%; max-width: 100%; overflow-x: auto; margin: 12px 0; border-collapse: collapse; }
+.markdown th, .markdown td { padding: 8px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
+.markdown th { background: var(--soft); font-weight: 650; }
+.markdown del { color: var(--muted); }
+.markdown :global(.contains-task-list) { padding-left: 4px; list-style: none; }
+.markdown :global(.task-list-item) { list-style: none; }
+.markdown :global(.task-list-item) > input { margin: 0 8px 0 0; accent-color: var(--accent); }
+.markdown :global(.footnotes) { margin-top: 24px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 14px; }
+.markdown :global(.footnotes) ol { padding-left: 20px; }
 .markdown img { max-width: 100%; }
 .markdown code { font-size: 14px; background: #edf0f2; padding: 1px 4px; border-radius: 4px; }
 .messageActions { display: flex; align-items: center; gap: 4px; margin-top: 4px; opacity: 0; }
