@@ -8,7 +8,7 @@
 
 ## 开始使用
 
-macOS/Linux 用户双击或执行 `start.command` 启动，Windows 用户双击 `start-windows.cmd` 启动。启动入口会自动检查并准备缺失的 uv、Python 依赖、Node.js 和前端产物；依赖已完整时直接复用现有环境。就绪后打开 [Navi](http://127.0.0.1:8766)，重复启动复用已有后台。
+macOS/Linux 用户双击或执行 `start.command` 启动，Windows 用户双击 `start-windows.cmd` 启动。启动入口会自动检查并准备缺失的 uv、Python 依赖、Node.js 和前端产物；前端源码、配置或依赖锁文件变化时重新构建，内容未变时复用现有产物。就绪后打开 [Navi](http://127.0.0.1:8766)，重复启动复用已有后台。
 
 启动完成后，启动终端窗口可以关闭。关闭浏览器也不会停止任务。macOS/Linux 使用 `stop.command` 和 `status.command`；Windows 使用 `stop-windows.cmd` 和 `status-windows.cmd`。
 
@@ -52,6 +52,8 @@ cd navi_claw
 仓库共享源码、锁定依赖、工程资料与验证代码。个人密钥、数据库、聊天状态和原始私人文本证据留在忽略版本控制的 `data/` 中；截图材料按用户确认共享。`engineering/requirements/修改队列.xlsx` 含敏感截图，只保存在维护者本机，克隆仓库不会获得该文件；对应需求见计划与已共享证据。每位组员独立创建本机状态，完整备份仅用于本机恢复。历史日志中的旧提交号保存在维护者本机归档分支，小组仓库从脱敏后的开发基线开始；旧阶段的验收材料仍随仓库保留。开发时从最新 `main` 创建功能分支，通过 Pull Request 汇合；提交前执行 `./test` 和 `npm --prefix frontend run build`。`./test --live` 会使用当前机器的密钥并消耗模型额度。
 
 更新前先保存自己分支的工作。回到 `main` 后先停止当前平台的后台入口，执行 `git pull --ff-only`，再通过对应平台的启动入口自动检查环境；macOS/Linux 也可执行 `./setup`、`./test`、`./start.command`。
+
+启动准备会校验前端输入与构建文件的内容指纹，识别删除、回滚及损坏的文件。旧版没有构建记录时会重建一次。构建失败时本次启动中止，修复后重新运行入口即可；检查失败不会把旧页面标记为最新。更新后需要刷新已打开的浏览器页面。
 
 在[本机设置页](http://127.0.0.1:8766/#settings)的「模型连接」填写密钥。自定义连接可命名；相同网关地址能分别保存 DeepSeek 和 OpenAI 的密钥、模型与协议，切换并保存时一并恢复。2026-11-29 的校园网关实测通过 `deepseek-v4-flash`（Messages）与 `gpt-5.6-sol`（Chat Completions），当前本机默认使用前者。模型名称可修改，只有真实连接检查成功才代表当前账户可用，模型列表存在也可能遇到上游故障。接口参考 [DeepSeek 官方英文实现](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/llm/llm-deepseek/README.md)。
 

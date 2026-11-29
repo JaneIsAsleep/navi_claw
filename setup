@@ -116,16 +116,22 @@ ensure_node() {
 }
 
 ensure_frontend() {
-  if [ -f "$NAVI_ROOT/frontend/dist/index.html" ]; then
+  build_state="$NAVI_ROOT/backend/navi/frontend_build.py"
+  if "$PYTHON" "$build_state" check "$NAVI_ROOT/frontend"; then
     return
+  else
+    check_status=$?
+    [ "$check_status" -eq 1 ] || exit "$check_status"
   fi
+  source_fingerprint=$("$PYTHON" "$build_state" fingerprint "$NAVI_ROOT/frontend")
   ensure_node
-  printf '%s\n' "正在构建前端..."
+  printf '%s\n' "正在为当前源码版本准备前端..."
   (
     cd "$NAVI_ROOT/frontend"
     npm ci
     npm run build
   )
+  "$PYTHON" "$build_state" record "$NAVI_ROOT/frontend" "$source_fingerprint"
 }
 
 ensure_python

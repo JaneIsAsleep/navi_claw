@@ -90,6 +90,7 @@
 | 功能 | CLI | TUI | Web |
 |---|---|---|---|
 | 启动、停止、查看服务状态 | 项目根目录 `start.command`、`stop.command`、`status.command`，亦可用 `./run` 前台运行。`./navi status` 查询运行中 Gateway | 顶栏显示连接状态。退出 TUI 后已启动的 Gateway 继续运行 | 打开本机入口。关闭页面后已启动的 Gateway 继续运行 |
+| 更新后前端一致性 | 启动及 setup 入口按源码、配置、锁文件和产物指纹判断重建；Windows 对应 `start-windows.cmd` / `setup-windows.cmd` | 共用启动准备，不改变 TUI 状态 | 构建通过后刷新页面使用新界面；未变化时复用构建，失败时本次启动中止 |
 | 状态持久化、重启恢复及防重复执行 | 共用本机 Gateway 和 SQLite 状态 | 共用本机 Gateway 和 SQLite 状态 | 共用本机 Gateway 和 SQLite 状态 |
 | 指定本机目录作为工作区、任意文件操作、运行 Shell 命令 | 暂无 | 暂无 | 暂无 |
 | 完全离线的模型推理 | 当前生成依赖配置的模型服务 | 当前生成依赖配置的模型服务 | 当前生成依赖配置的模型服务 |

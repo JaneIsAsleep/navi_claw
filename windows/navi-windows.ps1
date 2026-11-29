@@ -15,7 +15,7 @@ $Python = Join-Path $Venv "Scripts\python.exe"
 $RuntimeStamp = Join-Path $Venv ".navi-uv-lock"
 $LockFile = Join-Path $Root "uv.lock"
 $Frontend = Join-Path $Root "frontend"
-$FrontendIndex = Join-Path $Frontend "dist\index.html"
+$FrontendBuildState = Join-Path $Backend "navi\frontend_build.py"
 $NodeRoot = Join-Path $Root ".tools"
 $NodeVersion = "22.12.0"
 
@@ -138,8 +138,16 @@ function Ensure-Node {
 }
 
 function Ensure-Frontend {
-    if (Test-Path -LiteralPath $FrontendIndex) {
+    & $Python $FrontendBuildState check $Frontend
+    if ($LASTEXITCODE -eq 0) {
         return
+    }
+    if ($LASTEXITCODE -ne 1) {
+        throw "Frontend freshness check failed."
+    }
+    $sourceFingerprint = & $Python $FrontendBuildState fingerprint $Frontend
+    if ($LASTEXITCODE -ne 0) {
+        throw "Unable to fingerprint the frontend sources."
     }
     $nodeDirectory = Ensure-Node
     $npm = Join-Path $nodeDirectory "npm.cmd"
@@ -147,7 +155,7 @@ function Ensure-Frontend {
         throw "npm was not found in $nodeDirectory."
     }
     $env:Path = "$nodeDirectory;$env:Path"
-    Write-Host "Building the web interface. This is required only once per checkout..."
+    Write-Host "Preparing the web interface for this source version..."
     Push-Location $Frontend
     try {
         & $npm ci
@@ -157,6 +165,10 @@ function Ensure-Frontend {
         & $npm run build
         if ($LASTEXITCODE -ne 0) {
             throw "Frontend build failed."
+        }
+        & $Python $FrontendBuildState record $Frontend $sourceFingerprint
+        if ($LASTEXITCODE -ne 0) {
+            throw "Frontend changed during the build; run setup again."
         }
     }
     finally {
