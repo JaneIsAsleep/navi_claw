@@ -163,7 +163,7 @@ class Settings:
                 if not isinstance(value, str) or len(value) > 256 or any(not 33 <= ord(char) <= 126 for char in value.strip()):
                     raise ValueError("搜索密钥格式无效")
                 continue
-            if key in {"endpoint_id", "endpoint_urls"}:
+            if key in {"endpoint_id", "endpoint_urls", "endpoint_name"}:
                 continue
             if key not in DEFAULTS:
                 raise ValueError(f"不支持的设置：{key}")
@@ -192,6 +192,10 @@ class Settings:
                 ZoneInfo(valid["timezone"])
             except (ZoneInfoNotFoundError, ValueError) as error:
                 raise ValueError("时区名称无效") from error
+        if "endpoint_name" in values:
+            name = values["endpoint_name"]
+            if not isinstance(name, str) or len(name.strip()) > 80 or any(ord(char) < 32 for char in name):
+                raise ValueError("连接名称应为不超过 80 字的单行文本")
         with self.db.transaction() as conn:
             profile_id = values.get("endpoint_id", before["endpoint_id"])
             profiles = self.profiles(conn)
@@ -203,13 +207,29 @@ class Settings:
                 if not isinstance(urls, dict) or urls.keys() != OFFICIAL_URLS.keys():
                     raise ValueError("请填写两种协议的完整 Endpoint URL")
                 urls = {protocol: validate_endpoint(urls[protocol]) for protocol in OFFICIAL_URLS}
-                profile = next((profile for profile in profiles if profile["urls"] == urls), None)
+                name = values.get("endpoint_name", "").strip()
+                profile = next((profile for profile in profiles if profile["urls"] == urls and profile.get("name", "") == name), None)
                 if not profile:
-                    profile = {"id": uuid4().hex, "urls": urls}
-                    self.store(conn, "endpoint_profiles", [profile, *profiles])
+                    profile = {"id": uuid4().hex, "urls": urls, "name": name}
+                    profiles = [profile, *profiles]
                 profile_id = profile["id"]
+            elif "endpoint_name" in values:
+                if not profile:
+                    raise ValueError("请先选择自定义连接，再修改名称")
+                name = values["endpoint_name"].strip()
+                if any(other["id"] != profile_id and other["urls"] == profile["urls"] and other.get("name", "") == name for other in profiles):
+                    raise ValueError("相同地址下已有该名称的连接")
+                profile["name"] = name
             if "endpoint_id" in values or "endpoint_urls" in values:
                 valid["endpoint_id"] = profile_id
+                if profile and profile_id != before["endpoint_id"]:
+                    for field in ("model", "protocol"):
+                        if field not in valid and profile.get(field):
+                            valid[field] = profile[field]
+            if profile:
+                for field in ("model", "protocol"):
+                    profile[field] = valid.get(field, before[field])
+                self.store(conn, "endpoint_profiles", profiles)
             if values.get("api_key", "").strip():
                 self.save_api_key(profile_id, values["api_key"].strip())
             if values.get("web_search_api_key", "").strip():

@@ -1,0 +1,21 @@
+.panel { margin: 28px 0; }
+.statusGrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 20px 0; }
+.statusGrid > div { display: flex; flex-direction: column; gap: 7px; padding: 14px; border: 1px solid #deded8; border-radius: 12px; }
+.statusGrid span, .statusGrid small { color: #66645f; font-size: 12px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid #deded8; margin-bottom: 16px; padding-bottom: 12px; }
+.tabs button { padding: 9px 18px; border: 1px solid transparent; border-radius: 20px; color: inherit; background: transparent; cursor: pointer; }
+.tabs button[aria-selected='true'] { background: #edece4; border-color: #d3d0c3; font-weight: 600; }
+.filter { display: flex; align-items: center; gap: 12px; margin: 14px 0; }
+.entry { border: 1px solid #e1dfd6; border-radius: 14px; padding: 18px 20px; margin: 12px 0; overflow-wrap: anywhere; }
+.title { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px; }
+.title h4 { margin: 0 0 8px; font-size: 16px; }
+.title span, .meta { font-size: 12px; color: #6e6b63; }
+.entry p { margin: 8px 0; line-height: 1.6; }
+.strong { font-weight: 550; }
+.segment { border-left: 3px solid #cdd5c8; padding-left: 12px; margin: 12px 0; }
+.segment details { font-size: 13px; color: #68665d; }
+.pre { white-space: pre-wrap; }
+.monitor { margin-top: 24px; padding-top: 20px; border-top: 1px solid #deded8; }
+.monitor h4 { margin: 0; }
+@media (max-width: 800px) { .statusGrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .entry { padding: 14px; } }
+@media (max-width: 460px) { .statusGrid { grid-template-columns: 1fr; } }

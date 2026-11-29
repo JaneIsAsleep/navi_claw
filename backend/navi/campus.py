@@ -1,7 +1,8 @@
 import asyncio
 import ctypes
 from ctypes import wintypes
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import hashlib
 from html.parser import HTMLParser
 import json
 import os
@@ -13,7 +14,8 @@ from urllib.parse import urlparse
 
 import httpx
 
-from .campus_dashboard import build_dashboard
+from .campus_dashboard import CAMPUS_TZ, build_dashboard, _course
+from .campus_html import parse_announcements
 
 
 CAS_LOGIN = "https://cas.sustech.edu.cn/cas/login"
@@ -22,7 +24,9 @@ SERVICES = {
     "tis": {
         "name": "教学管理与服务平台",
         "login": "https://tis.sustech.edu.cn/cas",
-        "home": "https://tis.sustech.edu.cn/",
+        # The site root is a login-method picker that looks the same whether or not the visitor is signed
+        # in; /authentication/main is the page a signed-in session lands on.
+        "home": "https://tis.sustech.edu.cn/authentication/main",
     },
     "bb": {
         "name": "Blackboard 课程平台",
@@ -47,6 +51,7 @@ BB_CALENDAR_URL = (
     "?calcontext=personal&view=day&filter=showAll"
     "&tabId=_1_1&forwardUrl=index.jsp"
 )
+TIS_USER_URL = "https://tis.sustech.edu.cn/user/me"
 
 
 class CampusError(Exception):
@@ -176,7 +181,7 @@ class CampusService:
         return httpx.AsyncClient(
             timeout=30,
             follow_redirects=True,
-            headers={"User-Agent": USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
+            headers={"User-Agent": self._read_state().get("user_agent") or USER_AGENT, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
             transport=self.transport,
         )
 
@@ -192,11 +197,12 @@ class CampusService:
                 })
         return origins
 
-    def _write_storage_state(self, storage_state, storage=None):
+    def _write_storage_state(self, storage_state, storage=None, user_agent=None):
         raw = json.dumps({
             "version": SESSION_VERSION,
             "storage_state": storage_state,
             "storage": storage or {},
+            "user_agent": user_agent or self._read_state().get("user_agent"),
         }, separators=(",", ":")).encode()
         payload = b"DPAPI\0" + _dpapi(raw, True) if os.name == "nt" else raw
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -207,11 +213,11 @@ class CampusService:
         os.chmod(temporary, 0o600)
         temporary.replace(self.session_path)
 
-    def _write_session(self, cookies, storage=None):
+    def _write_session(self, cookies, storage=None, user_agent=None):
         self._write_storage_state({
             "cookies": cookies,
             "origins": self._storage_origins(storage),
-        }, storage)
+        }, storage, user_agent)
 
     def _read_state(self):
         try:
@@ -240,6 +246,7 @@ class CampusService:
                 "origins": origins if isinstance(origins, list) else [],
                 "storage": storage if isinstance(storage, dict) else {},
                 "storage_state": storage_state,
+                "user_agent": data.get("user_agent"),
             }
         except (UnicodeDecodeError, ValueError):
             return {"cookies": [], "origins": [], "storage": {}, "storage_state": {}}
@@ -279,7 +286,10 @@ class CampusService:
         return {"cookies": cookies, "origins": origins}
 
     def _playwright_storage_script(self):
-        storage = self._read_state()["storage"]
+        return self._storage_script(self._read_state()["storage"])
+
+    @staticmethod
+    def _storage_script(storage):
         if not storage:
             return ""
         packed_storage = json.dumps(storage, ensure_ascii=True, separators=(",", ":"))
@@ -314,8 +324,21 @@ class CampusService:
         cookies = self._read_session()
         return {
             "logged_in": self._profile_logged_in() or bool(cookies) or self._live_context() is not None,
+            "browser_login_supported": os.name == "nt",
             "services": [{"id": key, "name": value["name"]} for key, value in SERVICES.items()],
         }
+
+    def session_key(self):
+        """Opaque session scope, never a username or an exposed cookie."""
+        state = self._read_state()
+        if not state.get("cookies"):
+            return ""
+        return hashlib.sha256(json.dumps(state["cookies"], sort_keys=True).encode()).hexdigest()
+
+    async def _expire_session(self):
+        self._clear_session()
+        self._clear_profile_marker()
+        await self._close_browser()
 
     def _profile_logged_in(self):
         try:
@@ -358,13 +381,8 @@ class CampusService:
             },
         }
 
-    async def _close_browser(self):
-        context, browser, playwright = self.browser_context, self.browser, self.playwright
-        self.browser_context = None
-        self.browser = None
-        self.playwright = None
-        self.browser_login_page = None
-        self.browser_login_context = None
+    @staticmethod
+    async def _release(context, browser, playwright):
         if context is not None:
             try:
                 await context.close()
@@ -380,6 +398,15 @@ class CampusService:
                 await playwright.stop()
             except Exception:
                 pass
+
+    async def _close_browser(self):
+        context, browser, playwright = self.browser_context, self.browser, self.playwright
+        self.browser_context = None
+        self.browser = None
+        self.playwright = None
+        self.browser_login_page = None
+        self.browser_login_context = None
+        await self._release(context, browser, playwright)
 
     def _live_context(self):
         if self.browser is None or self.browser_context is None:
@@ -443,15 +470,18 @@ class CampusService:
                 last_error = error
         raise CampusError("无法启动 Edge 或 Chrome 浏览器") from last_error
 
-    async def _browser_context(self, playwright, headless, args=None):
+    async def _browser_context(self, playwright, headless, args=None, state=None, storage=None, user_agent=None):
         browser = await self._launch_browser(playwright, headless, args)
-        options = {"storage_state": self._playwright_storage_state()}
+        options = {"storage_state": self._playwright_storage_state() if state is None else state}
         if headless:
             options["viewport"] = {"width": 1280, "height": 900}
+            # CAS ties the sign-on session to the user agent that created it. A background browser has to
+            # introduce itself the way the login window did, or CAS asks for the password again.
+            options["user_agent"] = user_agent or self._read_state().get("user_agent")
         else:
             options["no_viewport"] = True
         context = await browser.new_context(**options)
-        storage_script = self._playwright_storage_script()
+        storage_script = self._storage_script(self._read_state()["storage"] if storage is None else storage)
         if storage_script:
             await context.add_init_script(storage_script)
         return browser, context
@@ -492,20 +522,7 @@ class CampusService:
         self.playwright = playwright
         self.browser = browser
         self.browser_context = context
-        return browser, context, None
-
-    @staticmethod
-    async def _minimize_page(page):
-        try:
-            session = await page.context.new_cdp_session(page)
-            window = await session.send("Browser.getWindowForTarget")
-            await session.send(
-                "Browser.setWindowBounds",
-                {"windowId": window["windowId"], "bounds": {"windowState": "minimized"}},
-            )
-            await session.detach()
-        except Exception:
-            pass
+        return browser, context, playwright
 
     @staticmethod
     async def _restore_page(page):
@@ -600,7 +617,8 @@ class CampusService:
         browser = None
         context = None
         playwright = None
-        keep_open = False
+        bb_browser = None
+        bb_context = None
         close_extra_page = None
         try:
             await self._close_browser()
@@ -645,59 +663,61 @@ class CampusService:
             except Exception:
                 pass
             storage = {"https://tis.sustech.edu.cn": await self._page_storage(page)}
-            self.browser_login_state = {"status": "waiting", "phase": "blackboard", "error": ""}
-            await page.goto(SERVICES["bb"]["login"], wait_until="domcontentloaded", timeout=30000)
-            deadline = asyncio.get_running_loop().time() + 90
-            while True:
-                if page.is_closed():
-                    raise CampusAuthError("浏览器在 Blackboard 登录完成前关闭")
-                current = urlparse(page.url)
-                cookies = await context.cookies()
-                bb_cookie = any(
-                    item.get("value") and "bb.sustech.edu.cn" in item.get("domain", "")
-                    for item in cookies
-                )
-                if current.hostname == "bb.sustech.edu.cn" and bb_cookie:
-                    break
-                if asyncio.get_running_loop().time() >= deadline:
-                    raise CampusAuthError("Blackboard 会话建立超时")
-                await asyncio.sleep(0.5)
-
-            try:
-                await page.wait_for_load_state("networkidle", timeout=15000)
-            except Exception:
-                pass
-            bb_origin = f"{urlparse(page.url).scheme}://{urlparse(page.url).netloc}"
-            storage[bb_origin] = await self._page_storage(page)
-            self.browser_login_state = {"status": "waiting", "phase": "validating", "error": ""}
-            cookies = [
-                {"domain": item.get("domain"), "path": item.get("path"), "name": item.get("name")}
-                for item in await context.cookies()
-                if item.get("value") and "sustech.edu.cn" in item.get("domain", "")
-            ]
-            if not any(item["name"] == "SESSION" and "tis.sustech.edu.cn" in item["domain"] for item in cookies):
-                raise CampusAuthError("浏览器登录后未获得教学平台会话")
-            self._debug(
-                "browser login completed " + json.dumps(
-                    {"cookies": cookies, "tis_user_ready": True},
-                    ensure_ascii=False,
-                )
-            )
-            access = await self._persist_browser_state(context, storage)
+            state = await context.storage_state()
+            window_agent = await page.evaluate("navigator.userAgent")
             if close_extra_page is not None:
                 context.remove_listener("page", close_extra_page)
                 close_extra_page = None
-            self.playwright = playwright
-            self.browser = browser
-            self.browser_context = context
-            keep_open = True
+            # The visible window has done its job; Blackboard signs on behind the scenes.
+            self.browser_login_page = None
+            self.browser_login_context = None
+            await self._release(context, browser, None)
+            browser = context = None
+            self.browser_login_state = {"status": "waiting", "phase": "blackboard", "error": ""}
+            bb_browser, bb_context = await self._browser_context(playwright, True, state=state, storage=storage, user_agent=window_agent)
+            try:
+                bb_page = await bb_context.new_page()
+                await bb_page.goto(SERVICES["bb"]["login"], wait_until="domcontentloaded", timeout=30000)
+                deadline = asyncio.get_running_loop().time() + 90
+                while True:
+                    if bb_page.is_closed():
+                        raise CampusAuthError("浏览器在 Blackboard 登录完成前关闭")
+                    current = urlparse(bb_page.url)
+                    cookies = [
+                        item for item in await bb_context.cookies()
+                        if item.get("value") and "sustech.edu.cn" in item.get("domain", "")
+                    ]
+                    if current.hostname == "bb.sustech.edu.cn" and any("bb.sustech.edu.cn" in item["domain"] for item in cookies):
+                        break
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise CampusAuthError("Blackboard 会话建立超时")
+                    await asyncio.sleep(0.5)
+                try:
+                    await bb_page.wait_for_load_state("networkidle", timeout=15000)
+                except Exception:
+                    pass
+                bb_origin = f"{urlparse(bb_page.url).scheme}://{urlparse(bb_page.url).netloc}"
+                storage[bb_origin] = await self._page_storage(bb_page)
+                self.browser_login_state = {"status": "waiting", "phase": "validating", "error": ""}
+                if not any(item["name"] == "SESSION" and "tis.sustech.edu.cn" in item["domain"] for item in cookies):
+                    raise CampusAuthError("浏览器登录后未获得教学平台会话")
+                self._debug(
+                    "browser login completed " + json.dumps(
+                        {"cookies": [{"domain": item.get("domain"), "path": item.get("path"), "name": item.get("name")} for item in cookies], "tis_user_ready": True, "blackboard_context": "headless"},
+                        ensure_ascii=False,
+                    )
+                )
+                self._write_storage_state(await bb_context.storage_state(), storage, user_agent=window_agent)
+                access = self._mark_logged_in()
+            finally:
+                await self._release(bb_context, bb_browser, None)
+                bb_browser = bb_context = None
             self.browser_login_state = {
                 "status": "succeeded",
                 "phase": "",
                 "error": "",
                 "latest_access": access,
             }
-            await self._minimize_page(page)
         except asyncio.CancelledError:
             self.browser_login_state = {"status": "idle", "phase": "", "error": ""}
             raise
@@ -709,23 +729,10 @@ class CampusService:
                     context.remove_listener("page", close_extra_page)
                 except Exception:
                     pass
-            if not keep_open and context is not None:
-                try:
-                    await context.close()
-                except Exception:
-                    pass
-                self.browser_login_page = None
-                self.browser_login_context = None
-            if not keep_open and browser is not None:
-                try:
-                    await browser.close()
-                except Exception:
-                    pass
-            if not keep_open and playwright is not None:
-                try:
-                    await playwright.stop()
-                except Exception:
-                    pass
+            self.browser_login_page = None
+            self.browser_login_context = None
+            await self._release(context, browser, playwright)
+            await self._release(bb_context, bb_browser, None)
 
     async def _validate_cookies(self, cookies):
         results = []
@@ -862,9 +869,7 @@ class CampusService:
                 raise CampusSessionExpired(message)
             finally:
                 if playwright is not None:
-                    await context.close()
-                    await browser.close()
-                    await playwright.stop()
+                    await self._close_browser()
 
     async def _browser_read_page(self, service, url, limit=PAGE_TEXT_LIMIT, refresh=False):
         if service not in SERVICES:
@@ -900,76 +905,119 @@ class CampusService:
                     await page.close()
             finally:
                 if playwright is not None:
-                    await context.close()
-                    await browser.close()
-                    await playwright.stop()
+                    await self._close_browser()
 
-    async def _browser_dashboard(self):
-        async with self.browser_lock:
-            state = self._playwright_storage_state()
-            if not state:
-                self._clear_profile_marker()
-                raise CampusSessionExpired("尚未登录校园平台")
-            browser, context, playwright = await self._read_context()
-            try:
-                storage = dict(self._read_state()["storage"])
+    async def _bb_get(self, client, url, **kwargs):
+        response = await client.get(url, headers=self._cookie_header(self._read_session(), url), **kwargs)
+        if response.status_code == 401 or self._is_cas_login(str(response.url), response.text) or (
+            response.url.path.lower().startswith("/webapps/login")
+        ):
+            raise CampusSessionExpired("校园平台会话已过期，请重新登录 CAS")
+        if response.url.host != "bb.sustech.edu.cn":
+            raise CampusError("Blackboard 返回了非预期地址")
+        if response.status_code >= 400:
+            raise CampusError(f"Blackboard 读取失败（HTTP {response.status_code}）")
+        if len(response.content) > 8_000_000:
+            raise CampusError("Blackboard 返回数据过大，请缩小读取范围")
+        return response
 
-                async def announcements():
-                    page = await context.new_page()
+    async def _http_dashboard(self):
+        if not self._read_session():
+            raise CampusSessionExpired("尚未登录校园平台")
+        now = datetime.now(CAMPUS_TZ)
+        coverage = {"calendar_days": 90, "attachments_parsed": False, "warnings": []}
+        async with self._client() as client:
+            async def announcements():
+                response = await self._bb_get(client, BB_ANNOUNCEMENTS_URL)
+                try:
+                    return parse_announcements(response.text, BB_ANNOUNCEMENTS_URL)
+                except ValueError as error:
+                    raise CampusError(str(error)) from None
+
+            async def events():
+                base = "https://bb.sustech.edu.cn/webapps/calendar/calendarData/"
+                response = await self._bb_get(client, base + "calendars", params={"mode": "personal", "course_id": ""})
+                try:
+                    calendars = response.json()["calendars"]
+                    if not isinstance(calendars, list) or any(not isinstance(row, dict) or "id" not in row for row in calendars):
+                        raise ValueError()
+                    ids = list(dict.fromkeys(str(row["id"]) for row in calendars))
+                except (ValueError, KeyError, TypeError):
+                    raise CampusError("Blackboard 日历列表结构未能识别") from None
+                batches, batch = [], []
+                for identity in ids:
+                    if batch and len(",".join(batch + [identity])) > 1500:
+                        batches.append(batch)
+                        batch = []
+                    batch.append(identity)
+                if batch:
+                    batches.append(batch)
+                result = []
+                for batch in batches:
+                    response = await self._bb_get(client, base + "events", params={
+                        "start": int(now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000),
+                        "end": int((now + timedelta(days=91)).timestamp() * 1000),
+                        "course_id": "", "calendarIds": ",".join(batch),
+                    })
                     try:
-                        await self._wait_page_content(page, "bb", BB_ANNOUNCEMENTS_URL)
-                        return await page.evaluate(
-                            """() => [...document.querySelectorAll('#announcementList > li.clearfix')]
-                                .slice(0, 40)
-                                .map(item => ({
-                                    id: item.id,
-                                    title: (item.querySelector('h3.item')?.innerText || '').trim(),
-                                    info: (item.querySelector('.announcementInfo')?.innerText || '').trim(),
-                                    details: (item.querySelector('.details')?.innerText || '').trim().slice(0, 8000),
-                                    attachments: [...item.querySelectorAll('a[href]')]
-                                        .map(link => ({text: (link.innerText || '').trim(), href: link.href}))
-                                        .slice(0, 8)
-                                }))"""
-                        )
-                    finally:
-                        await page.close()
+                        rows = response.json()
+                        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                            raise ValueError()
+                    except ValueError:
+                        raise CampusError("Blackboard 日历事件结构未能识别") from None
+                    result.extend({**row, "url": BB_CALENDAR_URL} for row in rows)
+                return result, calendars
 
-                async def events():
-                    page = await context.new_page()
-                    try:
-                        await self._wait_page_content(page, "bb", BB_CALENDAR_URL)
-                        return await page.evaluate(
-                            """() => [...document.querySelectorAll('.fc-event')]
-                                .map(item => ({text: (item.innerText || '').trim()}))
-                                .filter(item => item.text)"""
-                        )
-                    finally:
-                        await page.close()
-
-                announcement_items, calendar_events = await asyncio.gather(
-                    announcements(),
-                    events(),
-                )
-                if not announcement_items:
-                    raise CampusError("Blackboard 公告结构未能识别")
-                await self._persist_browser_state(context, storage)
-                return announcement_items, calendar_events
-            finally:
-                if playwright is not None:
-                    await context.close()
-                    await browser.close()
-                    await playwright.stop()
+            results = await asyncio.gather(announcements(), events(), return_exceptions=True)
+        # A confirmed auth failure invalidates the saved login; network/layout errors do not.
+        expired = next((result for result in results if isinstance(result, CampusSessionExpired)), None)
+        if expired:
+            raise expired
+        if all(isinstance(result, Exception) for result in results):
+            raise CampusError("Blackboard 公告和日历均读取失败，请稍后重试")
+        announcement_rows, event_rows, calendars = [], [], []
+        for index, result in enumerate(results):
+            name = "announcements" if index == 0 else "calendar"
+            coverage[name] = "failed" if isinstance(result, Exception) else "complete"
+            if isinstance(result, Exception):
+                coverage["warnings"].append("公告读取失败" if index == 0 else "日历读取失败")
+            elif index == 0:
+                announcement_rows = result
+            else:
+                event_rows, calendars = result
+        labels = {}
+        for row in calendars:
+            labels.setdefault(str(row.get("label") or "").casefold(), []).append(str(row["id"]))
+        for row in announcement_rows:
+            matches = labels.get(_course(row.get("info")).casefold(), [])
+            if not row.get("course_id") and len(matches) == 1:
+                row["course_id"] = matches[0]
+        coverage.update(announcements_read=len(announcement_rows), calendar_events_read=len(event_rows),
+                        calendars_read=len(calendars))
+        return announcement_rows, event_rows, coverage
 
     async def dashboard(self, refresh=False):
+        scope = self.session_key()
         if (
             not refresh
             and self.dashboard_cache
+            and self.dashboard_cache.get("scope") == scope
             and time.time() - self.dashboard_cache["cached_at"] <= PAGE_CACHE_SECONDS
         ):
             return {**self.dashboard_cache["value"], "cached": True}
-        announcements, events = await self._browser_dashboard()
+        try:
+            announcements, events, coverage = await self._http_dashboard()
+        except CampusSessionExpired:
+            if self.session_key() == scope:
+                await self._expire_session()
+            raise
+        except httpx.HTTPError:
+            raise CampusError("校园平台暂时无法连接，请稍后重试") from None
         value = build_dashboard(announcements, events)
-        self.dashboard_cache = {"cached_at": time.time(), "value": value}
+        value["coverage"] = coverage
+        if self.session_key() != scope:
+            raise CampusSessionExpired("校园登录已变化，请重新读取")
+        self.dashboard_cache = {"scope": scope, "cached_at": time.time(), "value": value}
         return {**value, "cached": False}
 
     @staticmethod
@@ -985,11 +1033,20 @@ class CampusService:
 
     @staticmethod
     def _is_service_login(service, url, html):
-        if CampusService._is_cas_login(url, html):
-            return True
-        if service == "tis":
-            return "非CAS用户登录" in html or 'action="/authentication/form"' in html
-        return False
+        # TIS pages cannot be classified by their text: the site root shows the login choices even for a
+        # signed-in visitor. Its session is verified through _tis_signed_in instead.
+        return CampusService._is_cas_login(url, html) or (service == "bb" and urlparse(url).path.lower().startswith("/webapps/login"))
+
+    @staticmethod
+    async def _tis_signed_in(client, headers=None):
+        # TIS answers /user/me with the signed-in user as JSON. Without a session it redirects to an HTML
+        # page that still carries status 200, so the payload has to be checked, not the status.
+        response = await client.post(TIS_USER_URL, headers=headers or {})
+        try:
+            data = response.json()
+        except ValueError:
+            return False
+        return isinstance(data, dict) and bool(data.get("id") or data.get("yhdm"))
 
     async def login(self, username, password):
         if not isinstance(username, str) or not username.strip():
@@ -1024,8 +1081,7 @@ class CampusService:
                     message = "CAS 要求验证码，请先在浏览器完成登录"
                 raise CampusAuthError(message)
 
-            tis = await client.get(SERVICES["tis"]["home"])
-            if self._is_service_login("tis", str(tis.url), tis.text):
+            if not await self._tis_signed_in(client):
                 raise CampusAuthError("CAS 登录成功，但教学平台会话建立失败")
             bb = await client.get(SERVICES["bb"]["login"])
             if self._is_cas_login(str(bb.url), bb.text):
@@ -1043,7 +1099,7 @@ class CampusService:
             ]
             if not cookies:
                 raise CampusAuthError("CAS 登录后未获得有效会话")
-            self._write_session(cookies)
+            self._write_session(cookies, user_agent=USER_AGENT)
         return {
             **self.status(),
             "latest_access": datetime.now(timezone.utc).isoformat(),
@@ -1052,10 +1108,15 @@ class CampusService:
     async def _service_page(self, client, service, cookies):
         url = SERVICES[service]["home"]
         response = await client.get(url, headers=self._cookie_header(cookies, url))
+        expired = self._is_cas_login(str(response.url), response.text)
+        if service == "tis":
+            expired = not await self._tis_signed_in(client, self._cookie_header(cookies, TIS_USER_URL))
+        if expired:
+            raise CampusSessionExpired("校园平台会话已过期，请重新登录 CAS")
         if (urlparse(str(response.url)).hostname or "") not in ALLOWED_HOSTS:
             raise CampusError("校园平台返回了非预期地址")
-        if self._is_service_login(service, str(response.url), response.text):
-            raise CampusSessionExpired("校园平台会话已过期，请重新登录 CAS")
+        if response.status_code >= 400:
+            raise CampusError(f"校园页面读取失败（HTTP {response.status_code}）")
         parser = _PortalParser()
         parser.feed(response.text)
         data = parser.result()
@@ -1089,13 +1150,20 @@ class CampusService:
         if not cookies:
             raise CampusSessionExpired("尚未登录校园平台")
         async with self._client() as client:
-            pages = []
+            pages, errors = [], []
             for target in targets:
-                pages.append(await self._service_page(client, target, cookies))
+                try:
+                    pages.append(await self._service_page(client, target, cookies))
+                except CampusSessionExpired:
+                    errors.append({"service": target, "error": "会话已过期"})
+            if not pages:
+                await self._expire_session()
+                raise CampusSessionExpired("校园平台会话已过期，请重新登录 CAS")
             return {
                 "logged_in": True,
                 "fetched_at": time.time(),
                 "services": pages,
+                "errors": errors,
             }
 
     async def read_page(self, service, url, limit=PAGE_TEXT_LIMIT, refresh=False):
@@ -1111,10 +1179,13 @@ class CampusService:
             raise CampusSessionExpired("尚未登录校园平台")
         async with self._client() as client:
             response = await client.get(url, headers=self._cookie_header(cookies, url))
+            if self._is_cas_login(str(response.url), response.text) or response.status_code == 401:
+                await self._expire_session()
+                raise CampusSessionExpired("校园平台会话已过期，请重新登录 CAS")
             if (urlparse(str(response.url)).hostname or "") not in ALLOWED_HOSTS:
                 raise CampusError("校园平台返回了非预期地址")
-            if self._is_cas_login(str(response.url), response.text):
-                raise CampusSessionExpired("校园平台会话已过期，请重新登录 CAS")
+            if response.status_code >= 400:
+                raise CampusError(f"校园页面读取失败（HTTP {response.status_code}）")
             parser = _PortalParser()
             parser.feed(response.text)
             data = parser.result()

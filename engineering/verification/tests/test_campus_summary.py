@@ -76,3 +76,43 @@ async def test_stale_campus_dashboard_returns_cache_and_schedules_refresh(tmp_pa
     assert result["stale"] is True
     assert result["refresh_scheduled"] is True
     assert result["brief"] == "旧总览"
+
+
+@pytest.mark.asyncio
+async def test_priority_summary_preserves_brief_and_facts_without_hiding_other_messages(tmp_path, monkeypatch):
+    model = DashboardModel()
+    gateway = Gateway(ROOT, tmp_path, model)
+    rows = [{"id": f"notice-{index}", "title": f"课程公告{index}", "course": "课程", "summary": "原文事实",
+             "published_at": 1780000000.0, "url": "https://bb.sustech.edu.cn/example", "kind": "notice"} for index in range(40)]
+    raw = {"summary": {"messages": 40, "deadlines": 0, "courses": 1}, "recent_messages": rows, "deadlines": []}
+    async def read(refresh=False):
+        return raw
+    monkeypatch.setattr(gateway.campus, 'dashboard', read)
+    result = await gateway.campus_dashboard(True)
+    assert result['summary_status'] == 'partial'
+    assert result['summarized_items'] == result['summary_requested_items'] == 24
+    assert len(result['recent_messages']) == result['summary']['messages'] == 40
+    assert result['brief'] == '模型生成的学习总览'
+    assert result['recent_messages'][-1]['summary'] == '原文事实'
+    assert result['recent_messages'][0]['raw_summary'] == '原文事实'
+    assert result['recent_messages'][0]['url'] == rows[0]['url']
+    assert model.calls == 3
+
+
+@pytest.mark.asyncio
+async def test_campus_cache_is_invalidated_when_model_key_or_connection_changes(tmp_path, monkeypatch):
+    model = DashboardModel()
+    gateway = Gateway(ROOT, tmp_path, model)
+    async def read(refresh=False):
+        return {"summary": {"messages": 1, "deadlines": 0, "courses": 1},
+                "recent_messages": [{"id": "notice", "title": "公告", "summary": "事实"}], "deadlines": []}
+    monkeypatch.setattr(gateway.campus, 'dashboard', read)
+    gateway.settings.update({'api_key': 'synthetic-key-a'})
+    await gateway.campus_dashboard()
+    assert (await gateway.campus_dashboard())['cached'] is True
+    gateway.settings.update({'api_key': 'synthetic-key-b'})
+    assert (await gateway.campus_dashboard())['cached'] is False
+    gateway.settings.update({'model': 'another-test-model'})
+    result = await gateway.campus_dashboard()
+    assert result['cached'] is False and result['summary_model'] == 'another-test-model'
+    assert model.calls == 3

@@ -137,6 +137,22 @@ def build_parser():
     sub.add_parser("status", help="查看完整状态")
     command = sub.add_parser("campus", help="查看 Blackboard 校园看板")
     command.add_argument("--refresh", action="store_true", help="跳过缓存，重新读取并整理")
+    monitor = sub.add_parser("campus-monitor", help="查看或启停校园自动检查")
+    operation = monitor.add_mutually_exclusive_group()
+    operation.add_argument("--enable", action="store_true", help="启用新公告与截止事项变化提醒")
+    operation.add_argument("--disable", action="store_true", help="暂停校园自动检查")
+    monitor.add_argument("--interval", type=int, default=3600, help="检查间隔秒数，300 至 86400")
+    command = sub.add_parser("tis", help="查询 TIS 课表、考试、成绩和已选课程")
+    command.add_argument("--area", choices=["timetable", "exams", "grades", "courses"], help="只查询指定数据，每页 20 条")
+    command.add_argument("--semester", default="current", help="学年:学期，例如 2026-2027:1；默认当前学期")
+    command.add_argument("--offset", type=int, default=0)
+    command.add_argument("--refresh", action="store_true", help="从 TIS 重新同步")
+    monitor = sub.add_parser("tis-monitor", help="查看或启停 TIS 变更提醒")
+    operation = monitor.add_mutually_exclusive_group()
+    operation.add_argument("--enable", action="store_true")
+    operation.add_argument("--disable", action="store_true")
+    monitor.add_argument("--interval", type=int, default=3600)
+    monitor.add_argument("--semester", default="current")
     sub.add_parser("sessions", help="查看未封存会话")
     search = sub.add_parser("search-sessions", help="搜索对话，包含封存话题")
     search.add_argument("query", nargs="?", default="")
@@ -265,7 +281,20 @@ def execute(api, args):
         state = call("GET", "/state")
         return state if name == "status" else state[name]
     if name == "campus":
-        return call("GET", f"/campus/dashboard?refresh={'true' if args.refresh else 'false'}")
+        return call("GET", f"/campus/dashboard?refresh={'true' if args.refresh else 'false'}", timeout=150)
+    if name == "campus-monitor":
+        if args.enable or args.disable:
+            return call("PUT", "/campus/monitor", {"enabled": args.enable, "interval_seconds": args.interval})
+        return call("GET", "/campus/monitor")
+    if name == "tis":
+        parameters = {"semester": args.semester, "refresh": str(args.refresh).lower()}
+        if args.area:
+            parameters.update(area=args.area, offset=args.offset)
+        return call("GET", "/campus/tis" + ("/query" if args.area else "") + "?" + urlencode(parameters), timeout=480)
+    if name == "tis-monitor":
+        if args.enable or args.disable:
+            return call("PUT", "/campus/tis/monitor", {"enabled": args.enable, "interval_seconds": args.interval, "semester": args.semester})
+        return call("GET", "/campus/tis/monitor")
     if name == "search-sessions":
         parameters = {"q": args.query, "scope": "all" if args.all else "title", "recent": str(args.recent).lower(),
                       "limit": args.limit, "offset": args.offset}

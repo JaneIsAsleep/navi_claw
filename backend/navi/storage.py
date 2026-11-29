@@ -17,6 +17,9 @@ def packed(value) -> str:
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, name TEXT NOT NULL, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tis_snapshots(account TEXT NOT NULL, semester TEXT NOT NULL, area TEXT NOT NULL, data TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'never', error TEXT NOT NULL DEFAULT '', checked REAL, succeeded REAL, revision INTEGER NOT NULL DEFAULT 0, raw_count INTEGER NOT NULL DEFAULT 0, item_count INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,semester,area));
+CREATE TABLE IF NOT EXISTS tis_changes(id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL, semester TEXT NOT NULL, area TEXT NOT NULL, item_id TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL, created REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS tis_changes_scope ON tis_changes(account,semester,area,id);
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', summary_through TEXT, created REAL NOT NULL, updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS messages(id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), role TEXT NOT NULL, content TEXT NOT NULL, job_id TEXT, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL);

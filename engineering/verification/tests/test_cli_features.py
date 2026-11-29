@@ -34,6 +34,18 @@ def shell(tmp_path, monkeypatch, capsys):
     return run, web, gateway
 
 
+def test_cli_campus_monitor_uses_shared_schedule(shell, monkeypatch):
+    run, _, gateway = shell
+    monkeypatch.setattr(gateway.campus, 'status', lambda: {'logged_in': True})
+    monkeypatch.setattr(gateway.campus, 'session_key', lambda: 'synthetic-cli-scope')
+    assert not run('campus-monitor')['enabled']
+    enabled = run('campus-monitor', '--enable', '--interval', '600')
+    assert enabled['enabled'] and enabled['interval_seconds'] == 600
+    assert run('campus-monitor', '--enable')['schedule_id'] == enabled['schedule_id']
+    assert not run('campus-monitor', '--disable')['enabled']
+    assert len(gateway.db.all("SELECT * FROM schedules WHERE kind='campus'")) == 1
+
+
 def test_cli_settings_and_schedule_lifecycle(shell, monkeypatch):
     run, web, gateway = shell
     monkeypatch.setattr(cli.getpass, 'getpass', lambda prompt: 'fake-model-key')

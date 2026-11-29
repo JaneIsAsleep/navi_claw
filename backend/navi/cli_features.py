@@ -41,13 +41,13 @@ def settings_command(api, args, read_secret):
         return wait_if_requested(api, args, api.call("POST", "/settings/check"))
     if args.operation == "delete-endpoint":
         return api.call("DELETE", "/settings/endpoints", {"endpoint_id": args.id})
-    values = fields(args, *SETTING_FIELDS, "endpoint_id")
+    values = fields(args, *SETTING_FIELDS, "endpoint_id", "endpoint_name")
     if args.messages_url or args.completions_url:
         if not args.messages_url or not args.completions_url or args.endpoint_id is not None:
             raise ValueError("添加 Endpoint 需要两种完整 URL，且不可同时指定 --endpoint")
         values["endpoint_urls"] = {"messages": args.messages_url, "chat_completions": args.completions_url}
     if args.set_key:
-        values["api_key"] = read_secret("DeepSeek API 密钥")
+        values["api_key"] = read_secret("模型 API 密钥")
     if args.set_search_key:
         values["web_search_api_key"] = read_secret("搜索服务 API 密钥")
     if not values:
@@ -81,6 +81,7 @@ def add_settings(sub):
     update.add_argument("--endpoint", dest="endpoint_id", type=lambda value: "" if value == "official" else value,
                         help="使用自定义配置 ID，或填 official 切回默认地址")
     update.add_argument("--messages-url", help="新增自定义 Endpoint 时的 Messages 完整 URL")
+    update.add_argument("--endpoint-name", help="连接名称；同一地址可用不同名称保存独立密钥和模型")
     update.add_argument("--completions-url", help="新增自定义 Endpoint 时的 Chat Completions 完整 URL")
     update.add_argument("--set-key", action="store_true", help="隐藏输入模型密钥")
     update.add_argument("--set-search-key", action="store_true", help="隐藏输入当前搜索服务的密钥")

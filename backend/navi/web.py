@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from .gateway import TERMINAL, APIError
 from .feed_http import FeedReadError
 from .storage import packed
-from .campus import CampusError
+from .campus import CampusAuthError, CampusError, CampusSessionExpired
 
 
 async def body(request, object_only=True):
@@ -299,6 +299,7 @@ def create_app(gateway, instance="test", project_id="test", shutdown_token=None,
         try:
             result = await gateway.campus.login(values["username"], values["password"])
             gateway.clear_campus_dashboard_cache()
+            gateway.tis.disconnect()
             return result
         except CampusError as error:
             raise APIError(str(error), 401) from error
@@ -306,6 +307,7 @@ def create_app(gateway, instance="test", project_id="test", shutdown_token=None,
     @app.post("/api/campus/browser-login")
     async def campus_browser_login():
         gateway.clear_campus_dashboard_cache()
+        gateway.tis.disconnect()
         return gateway.campus.start_browser_login()
 
     @app.get("/api/campus/browser-login/status")
@@ -314,6 +316,9 @@ def create_app(gateway, instance="test", project_id="test", shutdown_token=None,
 
     @app.post("/api/campus/logout")
     async def campus_logout():
+        gateway.campus_monitor.configure(False)
+        gateway.tis_monitor.configure(False)
+        gateway.tis.disconnect()
         result = await gateway.campus.logout()
         gateway.clear_campus_dashboard_cache()
         return result
@@ -323,13 +328,55 @@ def create_app(gateway, instance="test", project_id="test", shutdown_token=None,
         try:
             return await gateway.campus.overview(service, refresh)
         except CampusError as error:
-            raise APIError(str(error), 401) from error
+            raise APIError(str(error), 401 if isinstance(error, (CampusSessionExpired, CampusAuthError)) else 502) from error
 
     @app.get("/api/campus/dashboard")
     async def campus_dashboard(refresh: bool = False):
         try:
             return await gateway.campus_dashboard(refresh)
         except CampusError as error:
+            raise APIError(str(error), 401 if isinstance(error, (CampusSessionExpired, CampusAuthError)) else 502) from error
+
+    @app.get("/api/campus/monitor")
+    def campus_monitor_status():
+        return gateway.campus_monitor.status()
+
+    @app.get("/api/campus/tis")
+    async def tis_dashboard(semester: str | None = None, refresh: bool = False):
+        try:
+            return await gateway.tis.dashboard(semester, refresh)
+        except CampusError as error:
+            raise APIError(str(error), 401 if isinstance(error, CampusSessionExpired) else 502) from None
+
+    @app.get("/api/campus/tis/query")
+    async def tis_query(area: str, semester: str | None = None, refresh: bool = False, offset: int = 0):
+        try:
+            return await gateway.tis.query(area, semester, refresh, offset)
+        except CampusError as error:
+            raise APIError(str(error), 401 if isinstance(error, CampusSessionExpired) else 502) from None
+
+    @app.get("/api/campus/tis/monitor")
+    def tis_monitor_status():
+        return gateway.tis_monitor.status()
+
+    @app.put("/api/campus/tis/monitor")
+    async def tis_monitor_configure(request: Request):
+        values = await body(request)
+        if "enabled" not in values or set(values) - {"enabled", "interval_seconds", "semester"}:
+            raise ValueError("请指定 TIS 变更提醒的开关、周期和学期")
+        try:
+            return gateway.tis_monitor.configure(values["enabled"], values.get("interval_seconds", 3600), values.get("semester", "current"))
+        except CampusError as error:
+            raise APIError(str(error), 401 if isinstance(error, CampusSessionExpired) else 502) from None
+
+    @app.put("/api/campus/monitor")
+    async def campus_monitor_configure(request: Request):
+        values = await body(request)
+        if "enabled" not in values or set(values) - {"enabled", "interval_seconds"}:
+            raise ValueError("请指定是否启用校园自动检查和检查周期")
+        try:
+            return gateway.campus_monitor.configure(values["enabled"], values.get("interval_seconds", 3600))
+        except CampusSessionExpired as error:
             raise APIError(str(error), 401) from error
 
     @app.post("/api/campus/page")
@@ -346,7 +393,7 @@ def create_app(gateway, instance="test", project_id="test", shutdown_token=None,
                 refresh=values.get("refresh", False),
             )
         except CampusError as error:
-            raise APIError(str(error), 401) from error
+            raise APIError(str(error), 401 if isinstance(error, (CampusSessionExpired, CampusAuthError)) else 502) from error
 
     @app.post("/api/settings/check-native-search")
     async def check_native_search():

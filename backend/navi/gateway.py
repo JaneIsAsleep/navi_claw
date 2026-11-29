@@ -11,7 +11,11 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from .config import Settings
-from .campus import CampusService
+from .campus import CampusError, CampusService, CampusSessionExpired
+from .campus_monitor import CampusMonitor
+from .tis_sync import TisSync
+from .tis_monitor import TisMonitor
+from .campus_dashboard import CAMPUS_TZ, _upcoming
 from .campus_summary import (
     SYSTEM_PROMPT as CAMPUS_SUMMARY_PROMPT,
     merge_model_summaries,
@@ -60,6 +64,9 @@ class Gateway:
         self.skills = BriefingSkills(root, directory)
         self.feeds = PublicFeeds(self)
         self.campus = CampusService(self.directory)
+        self.campus_monitor = CampusMonitor(self)
+        self.tis = TisSync(self)
+        self.tis_monitor = TisMonitor(self)
         self.web_search = WebSearch()
         self.model = model or DeepSeek()
         self.listeners: dict[str, set[asyncio.Queue]] = {}
@@ -68,6 +75,7 @@ class Gateway:
         self.campus_dashboard_refresh_task = None
         self.campus_dashboard_refresh_error = ""
         self.campus_dashboard_last_attempt = 0.0
+        self.campus_dashboard_generation = 0
         self.running = False
         self.active: dict[str, asyncio.Task] = {}
         self.loops: list[asyncio.Task] = []
@@ -377,12 +385,38 @@ class Gateway:
         config["skill_instructions"] = self.skills.description(config["workflow"])
         return config
 
+    def _campus_view(self, value):
+        now = datetime.fromtimestamp(self.clock(), CAMPUS_TZ)
+        deadlines = [row for row in value.get("deadlines", []) if
+                     _upcoming(datetime.fromtimestamp(row["due_at"], CAMPUS_TZ), row.get("time_precision", "minute"), now)]
+        return {**value, "deadlines": deadlines, "summary": {**value["summary"], "deadlines": len(deadlines)}}
+
+    def _campus_model_key(self):
+        config = self.settings.current()
+        return self.settings.native_search_identity(config) or "unconfigured"
+
     async def campus_dashboard(self, refresh=False):
         now = self.clock()
+        scope = self.campus.session_key()
+        model_key = self._campus_model_key()
+        if self.campus_dashboard_cache and (
+            self.campus_dashboard_cache.get("scope", scope) != scope or
+            self.campus_dashboard_cache.get("model_key", model_key) != model_key
+        ):
+            self.clear_campus_dashboard_cache()
+        if self.campus_dashboard_cache is None and scope:
+            saved = self.db.one("SELECT value FROM settings WHERE key='campus_dashboard_cache'")
+            if saved:
+                try:
+                    cached = json.loads(saved["value"])
+                    if cached.get("scope") == scope and cached.get("model_key") == model_key and cached.get("version") == 2:
+                        self.campus_dashboard_cache = cached
+                except (ValueError, TypeError, AttributeError):
+                    pass
         cache = self.campus_dashboard_cache
         if not refresh and cache:
             age = max(0, now - cache["created"])
-            stale = age > CAMPUS_DASHBOARD_CACHE_SECONDS
+            stale = age > CAMPUS_DASHBOARD_CACHE_SECONDS or bool(self.campus_dashboard_refresh_error)
             value = {
                 **cache["value"],
                 "cached": True,
@@ -394,8 +428,24 @@ class Gateway:
                 value["refresh_scheduled"] = self._schedule_campus_dashboard_refresh()
             if self.campus_dashboard_refresh_error:
                 value["refresh_error"] = self.campus_dashboard_refresh_error
-            return value
-        return await self._build_campus_dashboard()
+            return self._campus_view(value)
+        task = self.campus_dashboard_refresh_task
+        if task is None or task.done():
+            self.campus_dashboard_last_attempt = self.clock()
+            task = asyncio.create_task(self._build_campus_dashboard())
+            self.campus_dashboard_refresh_task = task
+            task.add_done_callback(lambda completed: completed.exception() if not completed.cancelled() else None)
+        try:
+            return self._campus_view(await asyncio.shield(task))
+        except CampusSessionExpired:
+            self.campus_dashboard_refresh_error = "校园平台会话已过期，请重新登录 CAS"
+            raise
+        except CampusError as error:
+            self.campus_dashboard_refresh_error = str(error)
+            if not cache:
+                raise
+            return self._campus_view({**cache["value"], "cached": True, "stale": True, "cached_at": cache["created"],
+                                      "refresh_error": str(error), "refresh_scheduled": False})
 
     def _schedule_campus_dashboard_refresh(self):
         task = self.campus_dashboard_refresh_task
@@ -409,12 +459,18 @@ class Gateway:
 
     async def _background_campus_refresh(self):
         try:
-            await self._build_campus_dashboard()
+            return await self._build_campus_dashboard()
         except Exception as error:
             self.campus_dashboard_refresh_error = str(error)[:240]
+            cache = self.campus_dashboard_cache
+            if cache:
+                return {**cache["value"], "cached": True, "stale": True, "cached_at": cache["created"],
+                        "logged_in": self.campus.status()["logged_in"], "refresh_error": self.campus_dashboard_refresh_error}
 
     def clear_campus_dashboard_cache(self):
+        self.campus_dashboard_generation += 1
         self.campus_dashboard_cache = None
+        self.db.execute("DELETE FROM settings WHERE key='campus_dashboard_cache'")
         self.campus_dashboard_refresh_error = ""
         self.campus_dashboard_last_attempt = 0.0
         task = self.campus_dashboard_refresh_task
@@ -424,54 +480,71 @@ class Gateway:
 
     async def _build_campus_dashboard(self):
         async with self.campus_dashboard_lock:
-            dashboard = await self.campus.dashboard(True)
+            generation = self.campus_dashboard_generation
+            scope = self.campus.session_key()
+            model_key = self._campus_model_key()
+            try:
+                async with asyncio.timeout(100):
+                    dashboard = await self.campus.dashboard(True)
+            except TimeoutError:
+                raise CampusError("校园平台读取超时，请稍后重试") from None
             config = self.job_config()
             api_key = self.settings.api_key(config)
-            if not api_key and isinstance(self.model, DeepSeek):
-                raise APIError("请先在设置中配置当前模型的 API 密钥", 503)
-            payload = model_payload(dashboard)
+            payload = model_payload(dashboard, datetime.fromtimestamp(self.clock(), CAMPUS_TZ))
             items = payload["items"]
             batches = [
-                {"current_time": payload["current_time"], "items": items[index:index + 2]}
-                for index in range(0, len(items), 2)
+                {"current_time": payload["current_time"], "items": items[index:index + 8]}
+                for index in range(0, len(items), 8)
             ]
             summary_config = {
                 **config,
-                "max_output_tokens": min(1600, max(900, int(config["max_output_tokens"]))),
-                "request_timeout": min(45, max(20, int(config["request_timeout"]))),
+                "max_output_tokens": min(2400, int(config["max_output_tokens"])),
+                "request_timeout": min(25, max(10, int(config["request_timeout"]))),
             }
             semaphore = asyncio.Semaphore(3)
+            summary_job_id = f"campus-dashboard:{uid()}"
 
             async def ignore(_):
                 return None
 
             async def summarize_batch(batch):
                 async with semaphore:
-                    reservation = self.reserve_call(
-                        f"campus-dashboard:{uid()}",
-                        len(packed(batch).encode()),
-                        summary_config,
-                    )
                     try:
-                        reply = await self.model.chat(
-                            system=CAMPUS_SUMMARY_PROMPT,
-                            messages=[{"role": "user", "content": packed(batch)}],
-                            tools=[],
-                            config=summary_config,
-                            api_key=api_key,
-                            on_delta=ignore,
-                        )
+                        reservation = self.reserve_call(summary_job_id, len(packed(batch).encode()), summary_config)
+                        async with asyncio.timeout(30):
+                            reply = await self.model.chat(
+                                system=CAMPUS_SUMMARY_PROMPT,
+                                messages=[{"role": "user", "content": packed(batch)}],
+                                tools=[], config=summary_config, api_key=api_key, on_delta=ignore,
+                            )
                         self.finish_usage(reservation, reply)
-                        return parse_model_summary(reply.text)
-                    except (AgentError, ValueError, TypeError):
+                        result = parse_model_summary(reply.text)
+                        allowed = {item["id"] for item in batch["items"]}
+                        result["items"] = {key: text for key, text in result["items"].items() if key in allowed}
+                        return result
+                    except (AgentError, ValueError, TypeError, AttributeError, TimeoutError):
                         return None
 
-            summaries = await asyncio.gather(*(summarize_batch(batch) for batch in batches))
+            enabled = bool(api_key) or not isinstance(self.model, DeepSeek)
+            summaries = await asyncio.gather(*(summarize_batch(batch) for batch in batches)) if enabled else []
             summaries = [summary for summary in summaries if summary is not None]
-            if not summaries:
-                raise APIError("校园看板模型整理失败：模型未返回有效摘要", 502)
-            value = merge_model_summaries(dashboard, summaries)
-            self.campus_dashboard_cache = {"created": self.clock(), "value": value}
+            value = merge_model_summaries(dashboard, summaries) if summaries else {**dashboard, "model_generated": False, "summarized_items": 0}
+            total = len(dashboard.get("recent_messages", [])) + len(dashboard.get("deadlines", []))
+            value["summary_status"] = ("empty" if total == 0 else "unavailable" if not enabled else
+                                       "complete" if value["summarized_items"] == total else
+                                       "partial" if value["summarized_items"] else "failed")
+            value["summary_requested_items"] = len(items)
+            if not value["model_generated"]:
+                value["brief"] = f"已读取 {dashboard['summary']['messages']} 条公告、{dashboard['summary']['deadlines']} 条未来截止事项。"
+            value["summary_model"] = config["model"] if value["model_generated"] else ""
+            if generation != self.campus_dashboard_generation or self.campus.session_key() != scope:
+                raise CampusSessionExpired("校园登录已变化，请刷新校园页")
+            if self._campus_model_key() != model_key:
+                raise CampusError("模型连接已变化，请重新刷新校园页")
+            self.campus_dashboard_cache = {"version": 2, "scope": scope, "model_key": model_key, "created": self.clock(), "value": value}
+            if scope:
+                self.db.execute("INSERT INTO settings(key,value) VALUES('campus_dashboard_cache',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                                (packed(self.campus_dashboard_cache),))
             self.campus_dashboard_refresh_error = ""
             self.db.event(
                 "campus.dashboard_generated",
@@ -637,12 +710,14 @@ class Gateway:
         title, instruction = values.get("title", ""), values.get("instruction", "")
         kind = values.get("kind", "recurring")
         interval = values.get("interval_seconds", 3600)
-        if kind not in {"once", "recurring", "heartbeat"} or not isinstance(title, str) or not title.strip() or not isinstance(instruction, str) or not instruction.strip():
+        if kind not in {"once", "recurring", "heartbeat", "campus", "tis"} or not isinstance(title, str) or not title.strip() or not isinstance(instruction, str) or not instruction.strip():
             raise ValueError("请填写任务标题、指令和有效类型")
         if len(title) > 300 or len(instruction) > 20000:
             raise ValueError("任务内容过长")
         if (kind != "once" or "next_due" not in values) and (not finite_number(interval) or interval < 1):
             raise ValueError("周期至少为 1 秒")
+        if kind in {"campus", "tis"} and not 300 <= interval <= 86400:
+            raise ValueError("校园自动检查周期应为 300 至 86400 秒")
         due = self.schedule_due(values, self.clock() + interval if finite_number(interval) else self.clock())
         calendar_timezone = values.get("calendar_timezone")
         if calendar_timezone is not None:
@@ -658,6 +733,10 @@ class Gateway:
                 raise APIError("该目标已结束，不能添加关联提醒")
         identity, task_id, now = uid(), uid(), self.clock()
         with self.db.transaction() as conn:
+            if kind == "campus" and conn.execute("SELECT s.id FROM schedules s JOIN tasks t ON t.id=s.task_id WHERE s.kind='campus' AND t.state IN ('active','paused')").fetchone():
+                raise ValueError("已有校园自动检查，请编辑现有任务")
+            if kind == "tis" and conn.execute("SELECT s.id FROM schedules s JOIN tasks t ON t.id=s.task_id WHERE s.kind='tis' AND t.state IN ('active','paused')").fetchone():
+                raise ValueError("已有 TIS 自动检查，请编辑现有任务")
             if kind == "heartbeat" and conn.execute("SELECT s.id FROM schedules s JOIN tasks t ON t.id=s.task_id WHERE s.kind='heartbeat' AND t.state IN ('active','paused')").fetchone():
                 raise ValueError("每位用户使用一个 Heartbeat 检查任务。请编辑或取消已有 Heartbeat。")
             if values.get("goal_id"):
@@ -720,6 +799,8 @@ class Gateway:
         interval = values.get("interval_seconds", row["interval_seconds"])
         if row["kind"] != "once" and (not finite_number(interval) or interval < 1):
             raise ValueError("周期至少为 1 秒")
+        if row["kind"] in {"campus", "tis"} and not 300 <= interval <= 86400:
+            raise ValueError("校园自动检查周期应为 300 至 86400 秒")
         due = self.schedule_due(values, now + interval if operation == "resume" and interval else max(row["next_due"], now + 1) if operation == "resume" else row["next_due"])
         calendar_timezone = row["calendar_timezone"] if interval == row["interval_seconds"] else None
         if calendar_timezone and operation == "resume" and not ({"local_due", "next_due"} & values.keys()):
@@ -1059,7 +1140,7 @@ class Gateway:
             title = ('修改目标「' if kind == 'goal' else '修改提醒「') + title + '」'
             return self.propose(job['id'], ITEM_EDIT, title, target, body, conn=conn)
 
-    def propose(self, job_id, kind, title, target, body, *, conn=None):
+    def propose(self, job_id, kind, title, target, body, *, conn=None, auto_approve=True):
         if kind not in {"notification", "export"} and not (kind == ITEM_EDIT and conn is not None):
             raise ValueError("不支持的审批动作")
         if not all(isinstance(value, str) and value.strip() for value in (title, target, body)) or len(body) > 100000:
@@ -1086,7 +1167,7 @@ class Gateway:
                 raise ValueError('本轮已经有一项修改提案，请在对话中单独发起下一项。')
             write.execute("INSERT INTO actions(id,job_id,kind,title,target,body,status,content_hash,basis,created,updated,source_session_id) VALUES(?,?,?,?,?,?,'pending',?,'',?,?,?)", (identity, job_id, kind, title, target, body, digest, now, now, job["session_id"]))
             self.db.event("action.proposed", {"action_id": identity, "content_hash": digest, "kind": kind}, job_id, now, conn=write)
-        if kind == "notification" and json.loads(job["config"])["notification_policy"] == "daily":
+        if auto_approve and kind == "notification" and json.loads(job["config"])["notification_policy"] == "daily":
             self.decide(identity, "approve", digest, actor="policy", basis="用户已授权普通站内提醒自动发送；日常策略")
         return self.require("actions", identity, conn=conn)
 

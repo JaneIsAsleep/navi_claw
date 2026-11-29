@@ -30,6 +30,13 @@ def lock_exclusive(lock):
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def create_server(app):
+    # A reset connection can leave Windows transport cleanup pending. Bound the
+    # HTTP drain so ASGI lifespan cleanup still saves and stops the Gateway.
+    return uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8766, access_log=False,
+                                         log_level="info", timeout_graceful_shutdown=5))
+
+
 def main():
     DATA.mkdir(exist_ok=True)
     os.chmod(DATA, 0o700)
@@ -54,7 +61,7 @@ def main():
 
     app = create_app(gateway, instance, project_id, token, request_shutdown=request_shutdown)
     try:
-        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8766, access_log=False, log_level="info"))
+        server = create_server(app)
         server.run()
     finally:
         try:

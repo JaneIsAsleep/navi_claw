@@ -330,7 +330,7 @@ async def test_endpoint_history_and_credentials_through_settings_api(g, monkeypa
         saved = await web.put("/api/settings", json={"endpoint_urls": first})
         assert saved.status_code == 200
         first_id = saved.json()["endpoint_id"]
-        assert saved.json()["endpoint_profiles"] == [{"id": first_id, "urls": first}]
+        assert saved.json()["endpoint_profiles"] == [{"id": first_id, "urls": first, "name": "", "model": initial["model"], "protocol": initial["protocol"]}]
         assert not saved.json()["api_key_configured"]
         assert g.settings.api_key() == ""
         assert (await web.put("/api/settings", json={"api_key": "test-first-key"})).json()["api_key_configured"]
@@ -371,7 +371,8 @@ async def test_delete_endpoint_clears_key_and_falls_back_only_for_active_endpoin
         assert rejected.status_code == 400
         deleted = await web.request("DELETE", "/api/settings/endpoints", json={"endpoint_id": first_id})
         assert deleted.status_code == 200
-        assert deleted.json()["endpoint_id"] == second_id and deleted.json()["endpoint_profiles"] == [{"id": second_id, "urls": second}]
+        assert deleted.json()["endpoint_id"] == second_id
+        assert [(profile["id"], profile["urls"]) for profile in deleted.json()["endpoint_profiles"]] == [(second_id, second)]
         assert g.settings.api_key(old_first_config) == "" and g.settings.api_key() == "test-second"
         deleted = await web.request("DELETE", "/api/settings/endpoints", json={"endpoint_id": second_id})
         assert deleted.status_code == 200

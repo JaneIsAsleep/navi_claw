@@ -22,7 +22,7 @@ from .web_search import SEARCH_PROVIDERS
 
 PAGES = {
     "chat": ("对话", "打开会话与消息"),
-    "campus": ("校园", "查看 Blackboard 总览与 DDL"),
+    "campus": ("校园", "查看 Blackboard 总览与 TIS 教务信息"),
     "goals": ("目标", "查看目标与下一步"),
     "reminders": ("提醒", "查看提醒排程与投递"),
     "feed": ("动态", "浏览关注内容与来源"),
@@ -69,6 +69,10 @@ class TerminalAPI:
 
     async def call(self, method, path, values=None):
         options = {"json": values if values is not None else {}} if method != "GET" else {}
+        if path.startswith("/campus/dashboard"):
+            options["timeout"] = 150
+        if path.startswith("/campus/tis"):
+            options["timeout"] = 480
         response = await self.client.request(method, "/api" + path, **options)
         if response.is_error:
             try:
@@ -172,6 +176,12 @@ class NaviTerminal(App):
         self.feed_cursor = None
         self.feed_paged = False
         self.campus_dashboard = {}
+        self.campus_monitor = {}
+        self.campus_loading = False
+        self.tis_data = {}
+        self.tis_monitor = {}
+        self.tis_area = 'timetable'
+        self.tis_loading = False
         self.session_options = None
         self.item_options = None
 
@@ -243,6 +253,14 @@ class NaviTerminal(App):
             yield SystemCommand(label, description, lambda key=key: self.show_page(key))
         yield SystemCommand("新对话", "开始一个独立副对话", self.action_new_chat)
         yield SystemCommand("刷新", "重新读取本机 Gateway 的状态", self.action_refresh_data)
+        yield SystemCommand("更新校园数据", "重新读取 Blackboard 公告和截止事项", lambda: self.refresh_campus(True))
+        yield SystemCommand("启用校园自动检查", "每小时检查新公告、截止变化及临近截止，站内提醒", lambda: self.configure_campus_monitor(True))
+        yield SystemCommand("暂停校园自动检查", "停止自动读取校园数据", lambda: self.configure_campus_monitor(False))
+        yield SystemCommand("同步 TIS", "更新当前学期课表、考试、成绩与已选课程", lambda: self.refresh_tis(True))
+        for area, label in [('timetable', '课表'), ('exams', '考试安排'), ('grades', '成绩'), ('courses', '已选课程')]:
+            yield SystemCommand("TIS " + label, "查看当前学期，可在 Web 或 CLI 切换历史学期", lambda area=area: self.show_tis(area))
+        yield SystemCommand("启用 TIS 变更提醒", "每小时检查当前学期教学信息变化并站内提醒", lambda: self.configure_tis_monitor(True))
+        yield SystemCommand("暂停 TIS 变更提醒", "停止 TIS 教学信息自动检查", lambda: self.configure_tis_monitor(False))
         yield SystemCommand("会话搜索", "按标题和正文检索，包含封存对话", self.focus_search)
         yield SystemCommand("显示或隐藏侧栏", "在窄窗口腾出对话空间", self.action_sidebar)
 
@@ -299,6 +317,59 @@ class NaviTerminal(App):
         message = "无法连接本机 Gateway，请检查 ./status.command 或运行 ./start.command --no-browser" if isinstance(error, httpx.RequestError) else text(error)
         self.notify(message, severity="error", timeout=6)
 
+    @work(group="campus", exit_on_error=False)
+    async def refresh_campus(self, refresh=False):
+        if self.campus_loading:
+            return
+        self.campus_loading = True
+        try:
+            self.campus_dashboard = await self.api.call("GET", f"/campus/dashboard?refresh={'true' if refresh else 'false'}")
+            self.campus_monitor = await self.api.call("GET", "/campus/monitor")
+            if self.page == "campus":
+                self.render_library()
+        except (ValueError, httpx.HTTPError) as error:
+            self.failure(error)
+        finally:
+            self.campus_loading = False
+
+    @work(group="campus-monitor", exclusive=True, exit_on_error=False)
+    async def configure_campus_monitor(self, enabled):
+        try:
+            self.campus_monitor = await self.api.call("PUT", "/campus/monitor", {"enabled": enabled, "interval_seconds": 3600})
+            self.notify("已启用校园自动检查" if enabled else "已暂停校园自动检查")
+        except (ValueError, httpx.HTTPError) as error:
+            self.failure(error)
+
+    def show_tis(self, area):
+        self.tis_area = area
+        self.show_page('campus')
+        self.refresh_tis()
+
+    @work(group="tis", exit_on_error=False)
+    async def refresh_tis(self, refresh=False):
+        if self.tis_loading:
+            return
+        self.tis_loading = True
+        try:
+            self.tis_data = await self.api.call('GET', f"/campus/tis?refresh={'true' if refresh else 'false'}")
+            self.tis_monitor = await self.api.call('GET', '/campus/tis/monitor')
+            if self.page == 'campus':
+                self.render_library()
+        except (ValueError, httpx.HTTPError) as error:
+            self.failure(error)
+        finally:
+            self.tis_loading = False
+
+    @work(group="tis-monitor", exclusive=True, exit_on_error=False)
+    async def configure_tis_monitor(self, enabled):
+        try:
+            if enabled:
+                self.tis_data = await self.api.call('GET', '/campus/tis')
+            self.tis_monitor = await self.api.call('PUT', '/campus/tis/monitor', {'enabled': enabled, 'interval_seconds': 3600})
+            self.notify('已启用 TIS 变更提醒' if enabled else '已暂停 TIS 变更提醒')
+        except (ValueError, httpx.HTTPError) as error:
+            self.failure(error)
+
     @work(group="refresh", exclusive=True, exit_on_error=False)
     async def action_refresh_data(self):
         try:
@@ -311,7 +382,7 @@ class NaviTerminal(App):
                 if not self.feed_paged:
                     self.feed_cursor = feed["next_cursor"]
             elif self.page == "campus":
-                self.campus_dashboard = await self.api.call("GET", "/campus/dashboard?refresh=false")
+                self.refresh_campus()
             if self.session is None:
                 self.session = state["main_session_id"]
             self.render_sidebar()
@@ -558,17 +629,33 @@ class NaviTerminal(App):
             return list({row["id"]: row for row in rows}.values())
         if self.page == "campus":
             rows = []
+            labels = {'timetable': '课表', 'exams': '考试安排', 'grades': '成绩', 'courses': '已选课程'}
+            if self.tis_data:
+                area = self.tis_data.get('areas', {}).get(self.tis_area, {})
+                term = self.tis_data.get('semester', {}).get('label', '')
+                rows.append({'id': 'tis:status', 'campus_meta': f"TIS · {term}", 'payload': {
+                    'title': f"TIS {labels[self.tis_area]} · {area.get('count', 0)} 项",
+                    'body': f"同步状态：{area.get('status', 'never')}\n上次成功：{timestamp(area.get('synced_at'))}\n{self.tis_data.get('error') or area.get('error', '')}\nF1 可切换 TIS 类别、同步数据及启停提醒。历史学期使用 Web、CLI 或聊天查询。"}})
+                field_labels = {'weekday': '星期', 'period_start': '开始节次', 'period_end': '结束节次', 'week_label': '周次',
+                                'location': '地点', 'teachers': '教师', 'time_label': '考试时间', 'seat': '座位', 'status': '状态',
+                                'grade': '显示成绩', 'final_grade': '最终成绩', 'credits': '学分', 'remark': '备注', 'schedule_text': '排课详情'}
+                for item in area.get('items', []):
+                    body = '\n'.join(f'{label}：{item[key]}' for key, label in field_labels.items() if item.get(key) not in (None, ''))
+                    if item.get('segments'):
+                        body += '\n\n' + '\n\n'.join(segment['raw_text'] for segment in item['segments'])
+                    rows.append({'id': 'tis:' + item['id'], 'campus_meta': f"TIS {labels[self.tis_area]} · {term} · 更新 {timestamp(item.get('updated_at'))}",
+                                 'payload': {'title': item['course'], 'body': body, 'url': item['url']}})
             for item in self.campus_dashboard.get("recent_messages", []):
                 rows.append({
                     "id": f"message:{item['id']}",
                     "campus_meta": f"{item.get('course') or 'Blackboard'} · {item.get('published_label', '')}",
-                    "payload": {"title": item.get("title", ""), "body": item.get("summary", "")},
+                    "payload": {"title": item.get("title", ""), "body": item.get("summary", ""), "url": item.get("url", "")},
                 })
             for item in self.campus_dashboard.get("deadlines", []):
                 rows.append({
                     "id": f"deadline:{item['id']}",
                     "campus_meta": f"{item.get('course') or item.get('source') or 'Blackboard'} · {item.get('due_label', '')}",
-                    "payload": {"title": item.get("title", ""), "body": item.get("summary", "")},
+                    "payload": {"title": item.get("title", ""), "body": item.get("summary", ""), "url": item.get("url", "")},
                 })
             return rows
         collection = {"reminders": "schedules", "approvals": "actions", "activity": "jobs"}.get(self.page)
@@ -620,12 +707,14 @@ class NaviTerminal(App):
             if self.page == "approvals":
                 detail = action_details(row)
             elif self.page == "reminders":
-                kind = {"once": "单次提醒", "recurring": "周期提醒", "heartbeat": "自动检查"}.get(row["kind"], row["kind"])
+                kind = {"once": "单次提醒", "recurring": "周期提醒", "heartbeat": "自动检查", "campus": "Blackboard 自动检查", "tis": "TIS 变更提醒"}.get(row["kind"], row["kind"])
                 detail = f"{row['title']}\n{kind}  ·  {status(row['state'])}\n下次触发  {timestamp(row['next_due']) if row['state'] == 'active' else '暂无'}\n\n{row['instruction']}"
             elif self.page == "activity":
                 detail = f"{status(row['status'])}  ·  {timestamp(row['updated'])}\n\n{row['input']}\n\n{row.get('error') or row.get('result') or ''}"
             elif self.page == "campus":
                 detail = f"{payload.get('title', '')}\n{row.get('campus_meta', '')}\n\n{payload.get('body') or ''}"
+                if payload.get('url'):
+                    detail += '\n\n来源：' + payload['url']
             else:
                 detail = f"{payload.get('title', '')}\n{timestamp(row['created'])}\n\n{payload.get('body') or payload.get('abstract') or ''}"
                 if payload.get("next_step"):
@@ -636,6 +725,10 @@ class NaviTerminal(App):
                     detail += "\n\n来源\n" + "\n".join(f"{item.get('title', '')}  {item.get('url', '')}" for item in payload["sources"])
         if not detail and self.page == "campus":
             detail = text(self.campus_dashboard.get("brief", "尚未读取校园看板。"))
+            if self.campus_dashboard.get('refresh_error'):
+                detail += '\n更新失败，当前保留缓存：' + self.campus_dashboard['refresh_error']
+            detail += '\n自动检查：' + ('已启用' if self.campus_monitor.get('enabled') else '未启用，可在 F1 命令中开启')
+            detail += '\nTIS：F1 可查看课表、考试、成绩、已选课程，或执行同步。变更提醒：' + ('已启用' if self.tis_monitor.get('enabled') else '未启用')
         self.query_one("#detail", Static).update(text(detail) or "此处会显示选中条目的内容。")
         pending = bool(row and self.page == "approvals" and row["status"] == "pending")
         acknowledge = bool(row and self.page == "approvals" and row["kind"] == "notification"

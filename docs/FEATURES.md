@@ -1,6 +1,6 @@
 # Navi 功能对照表
 
-核对日期为 2026 年 11 月 28 日，以仓库当前源码和已有验收记录为准。CLI 指 `./navi` 的命令行子命令，TUI 指 `./navi tui` 全屏终端界面，Web 指本机浏览器界面。三个入口共用同一个 Gateway 和持久状态。
+核对日期为 2026 年 11 月 29 日，以仓库当前源码和已有验收记录为准。CLI 指 `./navi` 的命令行子命令，TUI 指 `./navi tui` 全屏终端界面，Web 指本机浏览器界面。三个入口共用同一个 Gateway 和持久状态。
 
 表中列出各通道可实际使用的入口。**对话**表示通过当前通道向助理提出请求，执行取决于模型和 Gateway 的权限。**后台**表示由 Gateway 统一执行。**暂无**表示该通道没有对应操作入口。仅能查看时会单独注明。
 
@@ -21,7 +21,13 @@
 | 排版、草稿和阅读位置 | JSON 回执与文本增量，无输入草稿管理 | 纯文本消息，运行期间按会话保存输入草稿 | Markdown 排版，本机浏览器保存草稿、会话与阅读位置 |
 | 对话级公开网页搜索 | `web-search`、`chat --web-search`、`chat --no-web-search` | 对话下方的联网开关 | 输入框上方的联网开关 |
 | 原生搜索能力检查及第三方回退 | `check-native-search --wait`、`search-settings` | 设置中的原生搜索测试与第三方配置 | 设置中的原生搜索测试与第三方配置 |
-| 校园近期消息与临近 DDL | `campus`、`campus --refresh` | 校园页显示模型整理结果，暂无登录入口 | 独立浏览器完成 CAS 登录，校园页显示消息、DDL、总览和手动刷新 |
+| 校园公告与未来 90 天 DDL | `campus`、`campus --refresh`，返回完整已读取列表 | 校园页完整列表与来源，F1「更新校园数据」；暂无登录入口 | Windows 独立浏览器 CAS 登录；公告、DDL、来源链接和「显示更多」；三端统一 HTTP 采集完整公告与结构化日历，原始事实不依赖模型 |
+| 校园自动检查 | `campus-monitor` 查状态，`--enable/--disable` 启停，`--interval` 配周期；也可对话委托 | F1「启用/暂停校园自动检查」，默认每小时；也可对话委托 | 校园页设置周期并启停；也可对话委托。后台检测新公告、内容及截止变化、24 小时/1 小时临近截止 |
+| TIS 课表、考试、成绩与已选课程 | `tis --refresh` 同步；`tis --area timetable/exams/grades/courses --semester 学年:学期 --offset N` 查询；无 area 时返回四类快照及学期列表 | F1「同步 TIS」和四类「TIS」查询，展示当前学期；历史学期通过聊天或转 Web/CLI | 独立 TIS 区域、四类同步状态、学期切换、教学周筛选、原始排课文字及来源；成绩默认折叠 |
+| TIS 增量同步与变更提醒 | `tis-monitor --enable/--disable --interval 3600 --semester current`；默认不启用 | F1 单独启停 TIS 提醒，默认当前学期每小时；暂无周期/学期直接编辑入口 | 明确启用后检查新增、变更、移除；可选择跟随当前学期或固定学期，通知不含成绩数值 |
+| TIS 聊天查询 | 三端聊天共用 `list_tis_semesters`、`query_tis` 和 `configure_tis_monitor`；成绩查询需明确提出 | 同左 | 同左；TIS 来源和过期提示附在实际查询结果后 |
+| 校园降级、缓存与恢复 | 共用会话隔离的本机缓存，校园请求超时 150 秒 | 独立读取任务避免被 5 秒状态轮询取消；失败保留旧内容 | 空数据正常显示；模型失败显示摘录，刷新失败保留旧内容，登录过期提供重新登录 |
+| 校园模型摘要与回答来源 | 当前模型优先整理最多 24 项；对话附真实来源及读取范围 | 同一 Gateway 摘要和聊天来源 | 显示摘要模型和覆盖数，部分成功保留有效总览；切换连接、模型或密钥使旧摘要缓存失效 |
 
 ## 目标、记忆和成果
 
@@ -70,8 +76,8 @@
 | 预览并添加公开 RSS/Atom、关注预设来源、暂停和恢复 | `feed sources/follow/preview/add-source/toggle-source` | 暂无 | 动态选项中的来源管理 |
 | 定时生成动态与构想、故障后的有限恢复 | 后台执行，`status` 可查看日更状态 | 后台执行，动态、构想和活动页查看结果 | 后台执行，动态与构想页显示最近更新和失败状态 |
 | 手动拉取订阅或生成动态简报 | `feed refresh`、`feed generate --wait` | 暂无 | 暂无直接入口 |
-| 模型密钥及真实连接测试 | `settings set --set-key`、`settings check --wait` | 可为当前连接保存密钥，暂无通用连接测试。另有原生搜索测试 | DeepSeek 连接设置及真实连接检查 |
-| 模型名、协议及自定义 Endpoint 新增、选择和删除 | `settings set`、`settings delete-endpoint` | 可查看当前模型和协议，暂无修改入口 | DeepSeek 连接设置和高级设置 |
+| 模型密钥及真实连接测试 | `settings set --set-key`、`settings check --wait` | 可为当前连接保存密钥，暂无通用连接测试。另有原生搜索测试 | 「模型连接」设置及真实连接检查，支持已验证的 Messages / Chat Completions 服务 |
+| 命名连接、模型、协议及自定义 Endpoint | `settings set --endpoint-name`、`--endpoint`、`settings delete-endpoint` | 可查看当前模型和协议，暂无切换入口 | 「模型连接」中新增、复制、选择或删除；同一地址可按名称独立保存密钥、模型和协议，选择后保存即切换 |
 | 第三方搜索服务及其密钥 | `search-settings` 或 `settings set`，隐藏输入密钥 | 设置中的服务选择和密码输入 | 第三方搜索设置 |
 | 时区、简报工作流、调用期限和预算 | `settings set` | 暂无修改入口 | 设置中的时区、高级设置与预算 |
 | 当日请求、Token 及费用估算 | `settings usage`、`status` | 暂无 | 设置中的今日使用 |
@@ -91,6 +97,12 @@
 
 日常启动时服务仅绑定本机，凭据保存在本机。生成任务会把相关会话、摘要、有效记忆和引用资料发往配置的模型服务。停用的记忆不参与后续调用。电脑休眠、关机或 Gateway 停止期间不会实时处理任务。
 
+停止服务时，HTTP 在途请求最多等待 5 秒，随后取消仍未结束的请求并继续 Gateway 生命周期清理，避免 Windows 连接重置后无限等待。此上限只限制 HTTP 请求排空，后台状态保存仍由既有停止流程完成。
+
+Blackboard 与 TIS 自动检查分别显式启用，使用现有调度、审批和 Outbox。Blackboard 首次建立基线并提示临近截止；TIS 首次成功读取每类数据只建立基线，随后提醒新增、变更和移除，不提供临近上课/考试倒计时提醒。无变化时不调用模型、不发送提醒；登录失效或变化时暂停，重新登录后需要恢复。严格通知策略下需要逐条审批。TIS 快照按账号指纹、学期、类型和课程记录隔离，保留成功读取时间与内容变化时间；失败不覆盖旧数据，换号不展示其他账号的数据，同账号重新验证后可恢复历史快照。退出登录会隐藏持久快照并暂停两类检查。当前只验证本科学生角色；考试真实样本与字段验收边界见 [TIS 验收](../engineering/reviews/2026-11-29-tis-acceptance.md)。附件正文、完整课程作业目录和作业完成状态仍待实现。Windows 以外的独立浏览器登录仍不支持。
+
 本表记录操作入口的实现情况。CLI 核对依据为命令解析与处理代码，以及功能和联网搜索测试。TUI 核对依据为界面事件和运行测试。Web 核对依据为实际 React 界面及其 Gateway 路由。新增 CLI 功能此前通过全量 278 项离线检查及隔离进程验收。真实模型、搜索与 RSS 结果需在配置对应服务后核验。设备实际休眠恢复、持续清醒时准点 06:00 与一周试用的观察状态见阶段验收记录。 [CLI 命令实现](../backend/navi/cli.py) · [CLI 功能实现](../backend/navi/cli_features.py) · [TUI 实现](../backend/navi/tui.py) · [Web 界面](../frontend/src/App.tsx) · [Gateway 路由](../backend/navi/web.py) · [CLI 测试](../engineering/verification/tests/test_cli_features.py) · [TUI 测试](../engineering/verification/tests/test_tui.py) · [阶段验收记录](../engineering/evidence/05-muse-revision-v2/implementation/ACCEPTANCE.md)
+
+2026-11-29 已通过校园网关的 DeepSeek 和 OpenAI 真实生成及校园摘要，模型名称、实际数据量和验证范围见 [模型对接验收](../engineering/reviews/2026-11-29-campus-model-integration.md)。此结果不证明所有模型的搜索能力；原生搜索仍须独立检查。
 
 新增、移除或调整功能时，在同一改动中更新对应行、受影响的通道入口和核对日期。通道只提供查看、依赖对话或依赖后台时，写明实际路径。真实服务和实机验收进展保留在相应验收记录中。 [CLI 命令用法](CLI.md) · [Web 使用说明](USAGE.md)

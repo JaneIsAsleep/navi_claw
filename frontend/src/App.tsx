@@ -81,6 +81,7 @@ export default function App() {
   const [searchKey, setSearchKey] = useState('')
   const [addingEndpoint, setAddingEndpoint] = useState(false)
   const [endpointUrls, setEndpointUrls] = useState(emptyEndpointUrls)
+  const [endpointName, setEndpointName] = useState('')
   const [endpointToDelete, setEndpointToDelete] = useState<EndpointProfile | null>(null)
   const selectedEndpoint = config?.endpoint_profiles.find(profile => profile.id === config.endpoint_id)
   const endpointSelect = useRef<HTMLSelectElement>(null)
@@ -552,31 +553,34 @@ export default function App() {
             event.preventDefault()
             void act(async () => {
               const { api_key_configured: _configured, native_search_check: _nativeCheck, web_search_keys_configured: _searchConfigured, endpoint_profiles: _profiles, official_endpoints: _official, ...fields } = config
-              const next = await api<Config>('/settings', 'PUT', { ...fields, ...(addingEndpoint ? { endpoint_urls: endpointUrls } : {}), ...(apiKey.trim() ? { api_key: apiKey } : {}), ...(searchKey.trim() ? { web_search_api_key: searchKey } : {}) })
+              const next = await api<Config>('/settings', 'PUT', { ...fields, ...(addingEndpoint ? { endpoint_urls: endpointUrls, endpoint_name: endpointName } : {}), ...(apiKey.trim() ? { api_key: apiKey } : {}), ...(searchKey.trim() ? { web_search_api_key: searchKey } : {}) })
               setConfig(next); setAddingEndpoint(false); setApiKey(''); setSearchKey('')
             }, '设置已保存。连接是否可用须看真实检查结果。')
           }}>
-            <h2>DeepSeek 连接</h2>
+            <h2>模型连接</h2>
             <label>Endpoint<select ref={endpointSelect} value={addingEndpoint ? 'new' : config.endpoint_id} onChange={event => {
               const value = event.target.value
               setAddingEndpoint(value === 'new')
               setEndpointUrls(emptyEndpointUrls)
-              setConfig({ ...config, endpoint_id: value === 'new' ? '' : value })
+              setEndpointName('')
+              const profile = config.endpoint_profiles.find(item => item.id === value)
+              setConfig({ ...config, endpoint_id: value === 'new' ? '' : value, model: profile?.model || config.model, protocol: profile?.protocol || config.protocol })
               setApiKey('')
             }}>
               <option value="">DeepSeek 官方（默认）</option>
-              {config.endpoint_profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.urls[config.protocol]}</option>)}
+              {config.endpoint_profiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name ? `${profile.name} · ${profile.model || ''}` : profile.urls[config.protocol]}</option>)}
               <option value="new">添加 Endpoint…</option>
             </select></label>
             <label>接口协议<select value={config.protocol} onChange={event => setConfig({ ...config, protocol: event.target.value as Protocol })}><option value="messages">Messages</option><option value="chat_completions">Chat Completions</option></select></label>
             {addingEndpoint ? <>
+              <label>连接名称<input maxLength={80} placeholder="例如：校园 DeepSeek 或校园 OpenAI" value={endpointName} onChange={event => setEndpointName(event.target.value)} /><span className={s.subtle}>同一地址可用不同名称保存独立的密钥和模型。</span></label>
               <label>Messages 完整 URL<input type="url" required maxLength={2048} placeholder="https://example.com/v1/messages" aria-describedby="messages-url-hint" value={endpointUrls.messages} onChange={event => setEndpointUrls({ ...endpointUrls, messages: event.target.value })} /><span id="messages-url-hint" className={s.subtle}>常见路径：/v1/messages 或 /anthropic/v1/messages。</span></label>
               <label>Chat Completions 完整 URL<input type="url" required maxLength={2048} placeholder="https://example.com/v1/chat/completions" aria-describedby="completions-url-hint" value={endpointUrls.chat_completions} onChange={event => setEndpointUrls({ ...endpointUrls, chat_completions: event.target.value })} /><span id="completions-url-hint" className={s.subtle}>常见路径：/v1/chat/completions，也可能是 /chat/completions。</span></label>
               <p className={s.subtle}>两条 URL 都以服务商文档为准。Navi 按协议使用对应地址，不追加路径。</p>
             </> : <>
               <p className={s.endpointAddress}>Messages：{(selectedEndpoint?.urls || config.official_endpoints).messages}<br />Chat Completions：{(selectedEndpoint?.urls || config.official_endpoints).chat_completions}</p>
               {selectedEndpoint && <div className={s.rowActions}>
-                <button type="button" className={s.textButton} disabled={working} onClick={() => { setEndpointUrls(selectedEndpoint.urls); setAddingEndpoint(true); setApiKey('') }}>复制并修改地址</button>
+                <button type="button" className={s.textButton} disabled={working} onClick={() => { setEndpointUrls(selectedEndpoint.urls); setEndpointName(selectedEndpoint.name ? `${selectedEndpoint.name} 副本` : ''); setAddingEndpoint(true); setApiKey('') }}>复制并修改地址</button>
                 <button type="button" className={s.dangerText} disabled={working} onClick={() => { setError(''); setEndpointToDelete(selectedEndpoint) }}>删除所选 Endpoint</button>
               </div>}
             </>}

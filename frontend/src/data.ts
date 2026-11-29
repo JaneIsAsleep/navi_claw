@@ -9,16 +9,17 @@ export type Schedule = { id: string; task_id: string; title: string; instruction
 export type CheckItem = { id: string; title: string; body?: string; priority: number; done: boolean; due_at?: number | null; source_url?: string }
 export type Protocol = 'messages' | 'chat_completions'
 export type EndpointUrls = Record<Protocol, string>
-export type EndpointProfile = { id: string; urls: EndpointUrls }
+export type EndpointProfile = { id: string; urls: EndpointUrls; name?: string; model?: string; protocol?: Protocol }
 export type CampusServiceInfo = { id: 'tis' | 'bb'; name: string }
-export type CampusStatus = { logged_in: boolean; services: CampusServiceInfo[] }
+export type CampusStatus = { logged_in: boolean; browser_login_supported?: boolean; services: CampusServiceInfo[] }
 export type CampusBrowserLogin = { status: 'idle' | 'waiting' | 'succeeded' | 'failed'; phase?: string; error: string; latest_access?: string }
 export type CampusLink = { title: string; url: string }
 export type CampusPage = { id?: 'tis' | 'bb'; service?: 'tis' | 'bb'; name?: string; title: string; url: string; text: string; text_length?: number; truncated?: boolean; links: CampusLink[] }
 export type CampusOverview = { logged_in: boolean; fetched_at: number; services: CampusPage[]; errors?: { service: 'tis' | 'bb'; error: string }[] }
-export type CampusDashboardItem = { id: string; title: string; course: string; published_at: number; published_label: string; summary: string; kind: 'notice' | 'assignment' | 'exam' | 'deadline'; url: string; attachments: CampusLink[] }
-export type CampusDeadline = { id: string; title: string; course: string; kind: 'notice' | 'assignment' | 'exam' | 'deadline'; due_at: number; due_label: string; url: string; source: string; summary?: string }
-export type CampusDashboard = { logged_in: boolean; generated_at: number; cached?: boolean; stale?: boolean; cached_at?: number; cache_expires_at?: number; refresh_scheduled?: boolean; refresh_error?: string; model_generated?: boolean; brief?: string; summary: { courses: number; messages: number; deadlines: number }; recent_messages: CampusDashboardItem[]; deadlines: CampusDeadline[] }
+export type CampusDashboardItem = { id: string; title: string; course: string; course_id?: string; published_at: number | null; published_label: string; summary: string; raw_summary?: string; model_generated?: boolean; kind: 'notice' | 'assignment' | 'exam' | 'deadline'; url: string; attachments: CampusLink[] }
+export type CampusDeadline = { id: string; title: string; course: string; course_id?: string; kind: 'notice' | 'assignment' | 'exam' | 'deadline'; due_at: number; due_date?: string; time_precision?: 'date' | 'minute'; due_label: string; url: string; source: string; summary?: string; raw_summary?: string }
+export type CampusMonitor = { enabled: boolean; schedule_id?: string | null; interval_seconds: number; next_due?: number | null; last_checked?: number; last_success?: number; status: string; error: string }
+export type CampusDashboard = { logged_in: boolean; generated_at: number; cached?: boolean; stale?: boolean; cached_at?: number; cache_expires_at?: number; refresh_scheduled?: boolean; refresh_error?: string; model_generated?: boolean; brief?: string; summary_status?: 'empty' | 'unavailable' | 'complete' | 'partial' | 'failed'; summarized_items?: number; summary_requested_items?: number; summary_model?: string; coverage?: { announcements_read: number; calendar_events_read: number; calendars_read: number; calendar_days: number; attachments_parsed: boolean; warnings: string[] }; summary: { courses: number; messages: number; deadlines: number }; recent_messages: CampusDashboardItem[]; deadlines: CampusDeadline[] }
 export const searchProviders = { bocha: '博查 Bocha', brave: 'Brave Search', anysearch: 'AnySearch' }
 export type SearchProvider = keyof typeof searchProviders
 export const nativeSearchLabels = {
@@ -37,7 +38,7 @@ export type Message = { interaction?: GoalCard; id: string; role: string; conten
 export type Detail = Item & { source_session?: Session; schedules: Schedule[]; artifacts: Item[]; timeline: { id: number; kind: string; created: number; data: Record<string, unknown> }[] }
 export type Editor = { kind: 'memory' | 'goal' | 'task' | 'check' | 'action' | 'source' | 'session' | 'brief'; id?: string; values: Record<string, string> }
 export type Tab = 'activity' | 'approvals' | 'reminders' | 'identity'
-export const labels: Record<string, string> = { pending: '等待处理', running: '进行中', succeeded: '已生成', failed: '失败', cancelled: '已取消', timed_out: '已超时', approved: '已批准，等待执行', rejected: '已拒绝，未执行', delivered: '已投递', invalidated: '已失效，未执行', uncertain: '执行结果待核查', active: '进行中', paused: '已暂停', completed: '已完成', once: '单次提醒', recurring: '周期提醒', heartbeat: '自动检查' }
+export const labels: Record<string, string> = { pending: '等待处理', running: '进行中', succeeded: '已生成', failed: '失败', cancelled: '已取消', timed_out: '已超时', approved: '已批准，等待执行', rejected: '已拒绝，未执行', delivered: '已投递', invalidated: '已失效，未执行', uncertain: '执行结果待核查', active: '进行中', paused: '已暂停', completed: '已完成', once: '单次提醒', recurring: '周期提醒', heartbeat: '自动检查', campus: 'Blackboard 自动检查', tis: 'TIS 变更提醒' }
 export const terminal = (status: string) => ['succeeded', 'failed', 'cancelled', 'timed_out'].includes(status)
 export const browserTimezone = () => Intl.DateTimeFormat().resolvedOptions().timeZone || undefined
 export const time = (value: number, timeZone?: string) => new Date(value * 1000).toLocaleString('zh-CN', { timeZone, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
