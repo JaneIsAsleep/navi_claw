@@ -57,7 +57,7 @@ async def main():
         port = server.servers[0].sockets[0].getsockname()[1]
         base = f"http://127.0.0.1:{port}"
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(channel="msedge", headless=True)
+            browser = await g.campus._launch_browser(pw, headless=True)
             try:
                 page = await browser.new_page(viewport={"width": 1365, "height": 950}, timezone_id="Asia/Shanghai")
                 page.set_default_timeout(15000)

@@ -135,5 +135,6 @@ ensure_frontend() {
 }
 
 ensure_python
+"$PYTHON" "$NAVI_ROOT/backend/navi/campus_browser.py" --prepare
 ensure_frontend
 printf '%s\n' "准备完成。"

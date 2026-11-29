@@ -18,10 +18,12 @@ STATE_ROOT = ROOT / 'engineering/verification/state'
 
 def output_directory():
     STATE_ROOT.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(ZoneInfo('Asia/Taipei')).strftime('%Y%m%d-%H%M%S')
-    path = ROOT / 'engineering/evidence/05-muse-revision-v2/implementation' / ('run-' + stamp)
-    path.mkdir(parents=True, exist_ok=False)
-    return path
+    report_root = ROOT / 'data/live-acceptance'
+    report_root.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(ZoneInfo('Asia/Shanghai')).strftime('%Y%m%d-%H%M%S')
+    # Live model replies and endpoint-specific diagnostics stay local. Only a
+    # reviewed aggregate acceptance summary belongs in version control.
+    return Path(tempfile.mkdtemp(prefix='run-' + stamp + '-', dir=report_root))
 
 
 def summarize(output_dir, phase):

@@ -183,8 +183,8 @@ export function CampusPanel() {
   }
 
   const browserLoginMessage = ({
-    opening: '正在打开独立 Edge 登录窗口。',
-    cas: '请在这个独立 Edge 窗口中完成 CAS 登录和人机验证。',
+    opening: '正在打开独立浏览器登录窗口。',
+    cas: '请在独立浏览器窗口中完成 CAS 登录和人机验证。',
     validating: '登录成功，正在验证校园会话。',
     blackboard: 'TIS 已登录，正在自动连接 Blackboard。',
   } as Record<string, string>)[browserLogin.phase || ''] || '等待浏览器登录完成。'
@@ -197,7 +197,7 @@ export function CampusPanel() {
     return <div className={s.settings}>
       <h2>CAS 登录</h2>
       <p className={s.subtle}>登录后只在本机保存平台会话，不保存 CAS 密码。校园看板会在本机整理 Blackboard 的通知、截止时间、作业和考试。</p>
-      {status.browser_login_supported === false && <p role="status">独立浏览器登录目前仅支持 Windows。此平台可通过校园登录 API 建立会话；遇到验证码时需要在受支持的平台完成登录。</p>}
+      {status.browser_login_supported === false && <p role="status">{status.browser_login_error || '当前环境无法打开登录窗口。请在 Windows、macOS 或有图形桌面的 Linux 中运行 Navi。'}</p>}
       {error && <p role="alert" className={s.failureText}>{error}</p>}
       {browserLogin.status === 'waiting'
         ? <p role="status" className={s.subtle}>{browserLoginMessage} 成功后窗口会自动关闭。</p>

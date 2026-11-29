@@ -72,7 +72,7 @@ async def main():
     errors = []
     try:
         async with async_playwright() as p:
-            browser = await p.chromium.launch(channel='msedge', headless=True)
+            browser = await g.campus._launch_browser(p, headless=True)
             page = await browser.new_page(viewport={'width': 1440, 'height': 1000})
             page.on('pageerror', lambda error: errors.append(error.stack))
             async def route(request):
@@ -91,7 +91,9 @@ async def main():
                 elif path == '/campus/status':
                     if scenario['mode'] == 'initial_failure':
                         return await request.fulfill(status=502, json={'detail': '虚构状态服务暂不可用'})
-                    value = {'logged_in': not scenario['expired'], 'browser_login_supported': True, 'services': []}
+                    supported = scenario['mode'] != 'no_desktop'
+                    value = {'logged_in': not scenario['expired'], 'browser_login_supported': supported,
+                             'browser_login_error': '' if supported else '校园登录需要图形桌面。请在 Linux 桌面或启用 WSLg 的 WSL2 中启动 Navi，再完成 CAS 验证。', 'services': []}
                 elif path == '/campus/dashboard':
                     if scenario['mode'] == 'refresh_failure':
                         return await request.fulfill(status=502, json={'detail': '虚构刷新连接失败'})
@@ -122,6 +124,14 @@ async def main():
                 except Exception:
                     print(json.dumps({'page_errors': errors, 'body': await page.locator('body').inner_text()}, ensure_ascii=False))
                     raise
+            scenario.update(mode='no_desktop', expired=True)
+            await open_campus()
+            await expect(page.get_by_role('button', name='使用独立浏览器登录')).to_be_disabled()
+            await expect(page.get_by_text('校园登录需要图形桌面。', exact=False)).to_be_visible()
+            scenario.update(mode='normal', expired=True)
+            await open_campus()
+            await expect(page.get_by_role('button', name='使用独立浏览器登录')).to_be_enabled()
+            scenario.update(mode='normal', expired=False)
             await open_campus()
             await expect(page.get_by_text('虚构课程公告 0', exact=True)).to_be_visible()
             await expect(page.get_by_text('智能摘要暂不可用，当前显示原文摘录和已识别的日期。')).to_be_visible()
@@ -209,6 +219,7 @@ async def main():
             await page.screenshot(path=str(OUT / 'model-settings-mobile.png'), full_page=True)
             assert not errors, errors
             result = {'data': 'synthetic', 'normal': True, 'show_more': True, 'monitor_toggle': True,
+                      'desktop_login_enabled_and_headless_explained': True,
                       'tis_term_switch_and_week_filter': True, 'tis_grade_explicit_reveal': True,
                       'tis_empty_exam_partial_failure_expiry_recovery': True, 'tis_monitor_separate_opt_in': True,
                       'refresh_failure_keeps_data': True, 'expired_login_keeps_data_and_offers_login': True,

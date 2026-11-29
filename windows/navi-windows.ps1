@@ -80,6 +80,11 @@ function Ensure-Python {
     [IO.File]::WriteAllText($RuntimeStamp, $lockHash, (New-Object Text.UTF8Encoding $false))
 }
 
+function Ensure-CampusBrowser {
+    & $Python (Join-Path $Backend "navi\campus_browser.py") --prepare
+    if ($LASTEXITCODE -ne 0) { throw "Campus browser setup failed." }
+}
+
 function Node-Version-Is-Supported([string]$NodeDirectory) {
     $node = Join-Path $NodeDirectory "node.exe"
     if (-not (Test-Path -LiteralPath $node)) {
@@ -178,6 +183,7 @@ function Ensure-Frontend {
 
 if ($Operation -eq "setup") {
     Ensure-Python
+    Ensure-CampusBrowser
     Ensure-Frontend
     Write-Host "Navi Windows setup is complete."
     exit 0
@@ -185,6 +191,7 @@ if ($Operation -eq "setup") {
 
 if ($Operation -eq "start") {
     Ensure-Python
+    Ensure-CampusBrowser
     Ensure-Frontend
 }
 elseif (-not (Test-Path -LiteralPath $Python)) {

@@ -418,6 +418,7 @@ class FakePage:
 
 def fake_browser_login(monkeypatch):
     import playwright.async_api
+    monkeypatch.setenv("DISPLAY", ":99")
 
     async def ready(page):
         return True
@@ -433,7 +434,6 @@ def fake_browser_login(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.name != "nt", reason="浏览器登录仅支持 Windows")
 async def test_browser_login_closes_window_after_cas_and_signs_into_blackboard_headlessly(tmp_path, monkeypatch):
     fake = fake_browser_login(monkeypatch)
     service = CampusService(tmp_path)
@@ -461,7 +461,6 @@ async def test_browser_login_closes_window_after_cas_and_signs_into_blackboard_h
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(os.name != "nt", reason="浏览器登录仅支持 Windows")
 async def test_browser_login_failure_closes_every_browser_and_keeps_no_session(tmp_path, monkeypatch):
     fake = fake_browser_login(monkeypatch)
     monkeypatch.setattr(FakeContext, "fail", True)

@@ -21,7 +21,7 @@
 | 排版、草稿和阅读位置 | JSON 回执与文本增量，无输入草稿管理 | 纯文本消息，运行期间按会话保存输入草稿 | Markdown 排版，本机浏览器保存草稿、会话与阅读位置 |
 | 对话级公开网页搜索 | `web-search`、`chat --web-search`、`chat --no-web-search` | 对话下方的联网开关 | 输入框上方的联网开关 |
 | 原生搜索能力检查及第三方回退 | `check-native-search --wait`、`search-settings` | 设置中的原生搜索测试与第三方配置 | 设置中的原生搜索测试与第三方配置 |
-| 校园公告与未来 90 天 DDL | `campus`、`campus --refresh`，返回完整已读取列表 | 校园页完整列表与来源，F1「更新校园数据」；暂无登录入口 | Windows 独立浏览器 CAS 登录；公告、DDL、来源链接和「显示更多」；三端统一 HTTP 采集完整公告与结构化日历，原始事实不依赖模型 |
+| 校园公告与未来 90 天 DDL | `campus`、`campus --refresh`，返回完整已读取列表 | 校园页完整列表与来源，F1「更新校园数据」；暂无登录入口 | Windows、macOS、桌面 Linux / WSLg 独立浏览器 CAS 登录；公告、DDL、来源链接和「显示更多」；三端统一 HTTP 采集完整公告与结构化日历，原始事实不依赖模型 |
 | 校园自动检查 | `campus-monitor` 查状态，`--enable/--disable` 启停，`--interval` 配周期；也可对话委托 | F1「启用/暂停校园自动检查」，默认每小时；也可对话委托 | 校园页设置周期并启停；也可对话委托。后台检测新公告、内容及截止变化、24 小时/1 小时临近截止 |
 | TIS 课表、考试、成绩与已选课程 | `tis --refresh` 同步；`tis --area timetable/exams/grades/courses --semester 学年:学期 --offset N` 查询；无 area 时返回四类快照及学期列表 | F1「同步 TIS」和四类「TIS」查询，展示当前学期；历史学期通过聊天或转 Web/CLI | 独立 TIS 区域、四类同步状态、学期切换、教学周筛选、原始排课文字及来源；成绩默认折叠 |
 | TIS 增量同步与变更提醒 | `tis-monitor --enable/--disable --interval 3600 --semester current`；默认不启用 | F1 单独启停 TIS 提醒，默认当前学期每小时；暂无周期/学期直接编辑入口 | 明确启用后检查新增、变更、移除；可选择跟随当前学期或固定学期，通知不含成绩数值 |
@@ -102,7 +102,7 @@ Web 设置和断连提示分别列出 Windows 与 macOS/Linux 的启动及停止
 
 停止服务时，HTTP 在途请求最多等待 5 秒，随后取消仍未结束的请求并继续 Gateway 生命周期清理，避免 Windows 连接重置后无限等待。此上限只限制 HTTP 请求排空，后台状态保存仍由既有停止流程完成。
 
-Blackboard 与 TIS 自动检查分别显式启用，使用现有调度、审批和 Outbox。Blackboard 首次建立基线并提示临近截止；TIS 首次成功读取每类数据只建立基线，随后提醒新增、变更和移除，不提供临近上课/考试倒计时提醒。无变化时不调用模型、不发送提醒；登录失效或变化时暂停，重新登录后需要恢复。严格通知策略下需要逐条审批。TIS 快照按账号指纹、学期、类型和课程记录隔离，保留成功读取时间与内容变化时间；失败不覆盖旧数据，换号不展示其他账号的数据，同账号重新验证后可恢复历史快照。退出登录会隐藏持久快照并暂停两类检查。当前只验证本科学生角色；考试真实样本与字段验收边界见 [TIS 验收](../engineering/reviews/2026-11-29-tis-acceptance.md)。附件正文、完整课程作业目录和作业完成状态仍待实现。Windows 以外的独立浏览器登录仍不支持。
+Blackboard 与 TIS 自动检查分别显式启用，使用现有调度、审批和 Outbox。Blackboard 首次建立基线并提示临近截止；TIS 首次成功读取每类数据只建立基线，随后提醒新增、变更和移除，不提供临近上课/考试倒计时提醒。无变化时不调用模型、不发送提醒；登录失效或变化时暂停，重新登录后需要恢复。严格通知策略下需要逐条审批。TIS 快照按账号指纹、学期、类型和课程记录隔离，保留成功读取时间与内容变化时间；失败不覆盖旧数据，换号不展示其他账号的数据，同账号重新验证后可恢复历史快照。退出登录会隐藏持久快照并暂停两类检查。当前只验证本科学生角色；考试真实样本与字段验收边界见 [TIS 验收](../engineering/reviews/2026-11-29-tis-acceptance.md)。附件正文、完整课程作业目录和作业完成状态仍待实现。独立浏览器登录支持 Windows、macOS 和桌面 Linux / WSLg；无图形桌面的 Linux 显示环境提示。启动准备可下载 Chromium，Linux 缺失系统库时需安装 Playwright 系统依赖。Windows 使用 DPAPI，macOS/Linux 使用用户目录中的独立密钥加密会话，旧明文会话读取后迁移；密钥缺失或会话损坏时显示未登录。CLI/TUI 共用登录后的数据，登录入口仍在 Web。macOS 暂未真机验收，Linux 与 Windows 验证范围见[跨平台验收](../engineering/reviews/2026-11-29-campus-cross-platform.md)。
 
 本表记录操作入口的实现情况。CLI 核对依据为命令解析与处理代码，以及功能和联网搜索测试。TUI 核对依据为界面事件和运行测试。Web 核对依据为实际 React 界面及其 Gateway 路由。新增 CLI 功能此前通过全量 278 项离线检查及隔离进程验收。真实模型、搜索与 RSS 结果需在配置对应服务后核验。设备实际休眠恢复、持续清醒时准点 06:00 与一周试用的观察状态见阶段验收记录。 [CLI 命令实现](../backend/navi/cli.py) · [CLI 功能实现](../backend/navi/cli_features.py) · [TUI 实现](../backend/navi/tui.py) · [Web 界面](../frontend/src/App.tsx) · [Gateway 路由](../backend/navi/web.py) · [CLI 测试](../engineering/verification/tests/test_cli_features.py) · [TUI 测试](../engineering/verification/tests/test_tui.py) · [阶段验收记录](../engineering/evidence/05-muse-revision-v2/implementation/ACCEPTANCE.md)
 

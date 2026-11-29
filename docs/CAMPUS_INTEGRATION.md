@@ -13,18 +13,20 @@
   - `cas.sustech.edu.cn`
 - CAS 存在滑块和二维码验证。账号密码直连登录不是主要登录方式。
 - Navi 页面与 TIS、BB 属于不同域，普通网页不能读取它们的 HttpOnly Cookie。
-- 当前可用登录方式是单个独立 Edge 窗口：
+- Windows、macOS 和桌面 Linux / WSLg 使用单个独立浏览器窗口：
   - CAS 和 TIS 在窗口中完成登录。
   - TIS 就绪后窗口立即关闭，BB 的 SSO 在后台无头浏览器中完成。
   - 看板通过 HTTP 使用保存的会话读取公告和结构化日历；原始动态页面读取仍可启动无头浏览器，结束后关闭。
 - 不记录 CAS 密码。
 - Cookie 和平台页面数据不得进入日志、Git、截图或共享证据。
-- 本机会话只写入被忽略的 `data/` 目录，并使用 Windows DPAPI 加密。
+- 会话密文只写入被忽略的 `data/` 目录。Windows 使用 DPAPI；macOS/Linux 使用 Fernet 认证加密，密钥留在项目之外的用户目录。
 
 ## 2. 代码结构
 
 | 文件 | 职责 |
 |---|---|
+| `backend/navi/campus_browser.py` | 平台与图形桌面检测、浏览器选择、Chromium 首次准备 |
+| `backend/navi/campus_session.py` | macOS/Linux 会话认证加密与用户密钥保存 |
 | `backend/navi/campus.py` | CAS/BB 登录、浏览器生命周期、Cookie 会话、原始页面读取 |
 | `backend/navi/campus_dashboard.py` | 从 BB 公告和日历提取消息、DDL，执行日期过滤和去重 |
 | `backend/navi/campus_html.py` | 识别完整公告列表、原始 ID 和来源链接，区分空列表与结构失效 |
@@ -58,7 +60,7 @@ Navi Web / CLI / TUI / Agent
             +--> TIS / Blackboard Cookie
             |
             v
-    HTTP 会话（原始动态页面可使用 Edge）
+    HTTP 会话（原始动态页面可使用独立浏览器）
             |
             +--> Blackboard 公告
             +--> Blackboard 日历 JSON，全部可访问日历、未来 90 天
@@ -90,7 +92,7 @@ Content-Type: application/json
 
 1. 使用单实例锁，已存在登录任务时直接复用。
 2. 已有有效会话和加密 Cookie 时直接返回成功，不创建窗口。
-3. 启动一个可见 Edge 窗口。
+3. 启动一个可见浏览器窗口。Windows 依次尝试 Edge、Chrome、Chromium；macOS/Linux 依次尝试 Chrome、Edge、Chromium。
 4. 打开 `https://tis.sustech.edu.cn/cas`。
 5. 用户在真实 CAS 页面完成账号密码、滑块或二维码验证。
 6. CAS 跳回 TIS，记录 TIS Cookie 和 localStorage。
@@ -154,7 +156,9 @@ data/campus-profile.json
 - sessionStorage
 - `user_agent`：发起登录的浏览器的 User-Agent，后台浏览器创建上下文时沿用
 
-Windows 下使用 DPAPI。允许排查的字段仅限：
+Windows 下继续使用 DPAPI。macOS/Linux 使用 Fernet 认证加密，会话以 `FERNET\0` 标记；用户密钥位于 macOS 的 `~/Library/Application Support/Navi/campus-session.key` 或 Linux 的 `${XDG_DATA_HOME:-~/.local/share}/navi/campus-session.key`。密钥目录权限为 0700，密钥和会话文件为 0600。密钥与项目分开保存，保护单独复制出的会话文件；同一系统用户仍可读取密钥，这不等同于系统钥匙串的保护。密钥不得进入 Git、日志或共享证据。旧 JSON 会话首次读取后加密迁移；无法解密时返回未登录，保留原文件供本机处理，重新登录后写入新会话。Windows DPAPI 文件不能直接搬到 macOS/Linux 继续登录。
+
+允许排查的字段仅限：
 
 - Cookie 名称
 - Cookie 域名
@@ -483,7 +487,7 @@ frontend/src/data.ts
 - `summary_model` 显示实际摘要模型；`partial` 显示成功摘要数量，其余保留原文摘录，日期和来源保持校园原始记录。
 - 首次状态失败显示错误和重试；手动刷新失败保留旧看板；登录失效保留页面内旧内容并提供重新登录。
 - `published_at` 可为 null，`time_precision` 区分日期和分钟；来源链接和附件列表可展开。附件正文尚未解析。
-- `browser_login_supported` 为 false 时说明当前平台的独立浏览器登录限制。
+- `browser_login_supported` 表示当前系统和图形环境是否支持打开登录窗口，Windows/macOS/桌面 Linux 均可用；Linux 检查 DISPLAY 或 WAYLAND_DISPLAY。为 false 时通过 `browser_login_error` 提供原因，Web 禁用按钮。实际浏览器启动失败会提示运行 setup 或安装 Linux 系统库。
 - 登录按钮只调用独立浏览器登录，不采集 CAS 密码。
 
 前端刷新策略：
@@ -531,6 +535,8 @@ data/gateway.log
 
 ## 12. 验证
 
+跨平台验收和复现命令见[2026-11-29 校园跨平台验收](../engineering/reviews/2026-11-29-campus-cross-platform.md)。Linux 已在 Ubuntu 24.04 / WSLg 上验证 X11、Wayland 真浏览器，并由用户完成真实 CAS 登录；真实 Blackboard/TIS 读取、加密会话恢复与退出清理通过，详见[发布验收](../engineering/reviews/2026-11-29-campus-cross-platform-release.md)。macOS 尚无真机验收。
+
 定向测试：
 
 ```powershell
@@ -554,7 +560,7 @@ data/gateway.log
 npm --prefix frontend run build
 ```
 
-虚构数据的浏览器交互检查（需已构建前端和本机 Edge）：
+虚构数据的浏览器交互检查（需已构建前端和可用的 Chrome、Edge 或 Playwright Chromium）：
 
 ```powershell
 .\.venv-win\Scripts\python.exe -X utf8 engineering/verification/campus_ui_qa.py

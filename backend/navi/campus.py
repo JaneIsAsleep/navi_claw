@@ -13,7 +13,9 @@ import time
 from urllib.parse import urlparse
 
 import httpx
+from cryptography.fernet import InvalidToken
 
+from . import campus_browser, campus_session
 from .campus_dashboard import CAMPUS_TZ, build_dashboard, _course
 from .campus_html import parse_announcements
 
@@ -204,7 +206,13 @@ class CampusService:
             "storage": storage or {},
             "user_agent": user_agent or self._read_state().get("user_agent"),
         }, separators=(",", ":")).encode()
-        payload = b"DPAPI\0" + _dpapi(raw, True) if os.name == "nt" else raw
+        self._write_session_bytes(raw)
+
+    def _write_session_bytes(self, raw):
+        try:
+            payload = b"DPAPI\0" + _dpapi(raw, True) if os.name == "nt" else campus_session.protect(raw)
+        except (OSError, ValueError) as error:
+            raise CampusError("无法保存加密校园会话，请检查当前用户目录的权限及会话密钥。") from error
         self.directory.mkdir(parents=True, exist_ok=True)
         temporary = self.session_path.with_suffix(".tmp")
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -224,10 +232,19 @@ class CampusService:
             payload = self.session_path.read_bytes()
         except OSError:
             return {"cookies": [], "origins": [], "storage": {}, "storage_state": {}}
-        if payload.startswith(b"DPAPI\0"):
-            payload = _dpapi(payload[6:], False)
         try:
+            legacy = not payload.startswith((b"DPAPI\0", campus_session.PREFIX))
+            if payload.startswith(b"DPAPI\0"):
+                if os.name != "nt":
+                    return {"cookies": [], "origins": [], "storage": {}, "storage_state": {}}
+                payload = _dpapi(payload[6:], False)
+            elif payload.startswith(campus_session.PREFIX):
+                payload = campus_session.unprotect(payload)
             data = json.loads(payload)
+            if not isinstance(data, (dict, list)):
+                raise ValueError("Invalid session format")
+            if legacy:
+                self._write_session_bytes(payload)
             if isinstance(data, list):
                 return {
                     "cookies": data,
@@ -248,7 +265,7 @@ class CampusService:
                 "storage_state": storage_state,
                 "user_agent": data.get("user_agent"),
             }
-        except (UnicodeDecodeError, ValueError):
+        except (OSError, UnicodeDecodeError, ValueError, InvalidToken, CampusError):
             return {"cookies": [], "origins": [], "storage": {}, "storage_state": {}}
 
     def _read_session(self):
@@ -322,9 +339,11 @@ class CampusService:
 
     def status(self):
         cookies = self._read_session()
+        problem = campus_browser.login_problem()
         return {
-            "logged_in": self._profile_logged_in() or bool(cookies) or self._live_context() is not None,
-            "browser_login_supported": os.name == "nt",
+            "logged_in": bool(cookies) or self._live_context() is not None,
+            "browser_login_supported": not problem,
+            "browser_login_error": problem,
             "services": [{"id": key, "name": value["name"]} for key, value in SERVICES.items()],
         }
 
@@ -459,16 +478,17 @@ class CampusService:
         return self.browser_login_status()
 
     async def _launch_browser(self, playwright, headless, args=None):
-        last_error = None
-        for channel in ("msedge", "chrome"):
+        errors = []
+        for channel in campus_browser.browser_channels():
             try:
                 options = {"channel": channel, "headless": headless}
-                if args:
-                    options["args"] = args
+                arguments = campus_browser.launch_arguments(headless, args)
+                if arguments:
+                    options["args"] = arguments
                 return await playwright.chromium.launch(**options)
             except Exception as error:
-                last_error = error
-        raise CampusError("无法启动 Edge 或 Chrome 浏览器") from last_error
+                errors.append(error)
+        raise CampusError(campus_browser.launch_failure(errors)) from None
 
     async def _browser_context(self, playwright, headless, args=None, state=None, storage=None, user_agent=None):
         browser = await self._launch_browser(playwright, headless, args)
@@ -480,10 +500,15 @@ class CampusService:
             options["user_agent"] = user_agent or self._read_state().get("user_agent")
         else:
             options["no_viewport"] = True
-        context = await browser.new_context(**options)
-        storage_script = self._storage_script(self._read_state()["storage"] if storage is None else storage)
-        if storage_script:
-            await context.add_init_script(storage_script)
+        context = None
+        try:
+            context = await browser.new_context(**options)
+            storage_script = self._storage_script(self._read_state()["storage"] if storage is None else storage)
+            if storage_script:
+                await context.add_init_script(storage_script)
+        except BaseException:
+            await self._release(context, browser, None)
+            raise
         return browser, context
 
     @staticmethod
@@ -602,11 +627,12 @@ class CampusService:
             await self._run_browser_login()
 
     async def _run_browser_login(self):
-        if os.name != "nt":
+        problem = campus_browser.login_problem()
+        if problem:
             self.browser_login_state = {
                 "status": "failed",
                 "phase": "",
-                "error": "浏览器登录当前仅支持 Windows；Linux 可使用直接登录。",
+                "error": problem,
             }
             return
         try:
