@@ -380,6 +380,17 @@ class Gateway:
                 conn.execute("UPDATE messages SET unread=0 WHERE outbox_id=?", (row["outbox_id"],))
         return {"dismissed": True, "outbox_id": row["outbox_id"]}
 
+    def dismiss_action_card(self, identity):
+        with self.db.transaction() as conn:
+            row = conn.execute("SELECT chat_dismissed_at FROM actions WHERE id=?", (identity,)).fetchone()
+            if row is None:
+                raise APIError("没有找到行动提案", 404)
+            dismissed_at = row["chat_dismissed_at"]
+            if dismissed_at is None:
+                dismissed_at = self.clock()
+                conn.execute("UPDATE actions SET chat_dismissed_at=? WHERE id=?", (dismissed_at, identity))
+        return {"chat_dismissed_at": dismissed_at}
+
     def job_config(self):
         config = self.settings.current()
         config["skill_instructions"] = self.skills.description(config["workflow"])

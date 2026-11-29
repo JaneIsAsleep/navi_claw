@@ -268,6 +268,10 @@ def create_app(gateway, instance="test", project_id="test", shutdown_token=None,
     def dismiss_delivered_reminder(identity: str):
         return gateway.dismiss_delivered_reminder(identity)
 
+    @app.post("/api/actions/{identity}/dismiss-card")
+    def dismiss_action_card(identity: str):
+        return gateway.dismiss_action_card(identity)
+
     @app.put("/api/settings")
     async def settings(request: Request):
         result = gateway.settings.update(await body(request))

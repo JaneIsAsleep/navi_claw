@@ -21,7 +21,7 @@ function editValue(field: string, value: EditValue, timezone: string) {
   return field === 'state' ? labels[value] || value : value
 }
 
-export function ActionCard({ row, working, decide, edit, openSource, history, dismissReminder }: { row: Action; working: boolean; decide: (row: Action, decision: string) => void; edit: (row: Action) => void; openSource: (id: string) => void; history: (path: string) => void; dismissReminder?: (id: string) => void }) {
+export function ActionCard({ row, working, decide, edit, openSource, history, dismiss }: { row: Action; working: boolean; decide: (row: Action, decision: string) => void; edit: (row: Action) => void; openSource: (id: string) => void; history: (path: string) => void; dismiss?: (row: Action) => void }) {
   const container = useRef<HTMLElement>(null)
   const itemEdit = row.kind === 'item_edit' ? JSON.parse(row.body) as ItemEdit : null
   const status = itemEdit && row.status === 'delivered' ? '已执行' : itemEdit && row.status === 'pending' ? '待审批' : labels[row.status]
@@ -44,8 +44,8 @@ export function ActionCard({ row, working, decide, edit, openSource, history, di
     {row.delivery_error && <p className={s.failureText}>{row.delivery_error}</p>}
     {row.source_title ? <button className={s.textButton} onClick={() => openSource(row.source_session_id!)}>原提案：{row.source_title}{row.source_state === 'archived' ? '（已封存）' : ''}</button> : <p className={s.subtle}>暂无关联对话</p>}
     <button className={s.textButton} onClick={() => history('/actions/' + row.id + '/history')}>版本与执行记录</button>
-    {dismissReminder && row.kind === 'notification' && (row.status === 'delivered' || row.delivery_state === 'delivered') && row.acknowledged_at == null && (
-      <button type="button" className={s.secondary} disabled={working} onClick={() => dismissReminder(row.id)}>收到</button>
+    {dismiss && (
+      <button type="button" className={s.secondary} disabled={working} title={row.status === 'pending' ? '收起卡片，提案仍可在审核请求中处理' : '从对话中收起'} onClick={() => dismiss(row)}>收到</button>
     )}
     {row.status === 'pending' && <div className={s.approvalButtons}>
       <button className={s.primary} disabled={working} onClick={() => decision('approve')}><Check size={16} />批准执行</button>

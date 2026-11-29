@@ -47,6 +47,27 @@ def reminder(gateway, title, offset=7200):
                              'next_due': gateway.clock() + offset, 'interval_seconds': 86400})
 
 
+async def test_dismiss_action_card_preserves_pending_approval_and_survives_restart(gateway):
+    job = gateway.chat('准备导出')
+    action = gateway.propose(job['id'], 'export', '测试提案', 'sample.md', '测试正文')
+    path = f"/api/actions/{action['id']}/dismiss-card"
+    app = create_app(gateway)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://testserver') as client:
+        first = await client.post(path, json={})
+        assert first.status_code == 200
+        gateway.clock.now += 1
+        assert (await client.post(path, json={})).json() == first.json()
+        assert (await client.post('/api/actions/missing/dismiss-card', json={})).status_code == 404
+    restored = Gateway(ROOT, gateway.directory, Model(), gateway.clock)
+    row = next(row for row in restored.snapshot()['actions'] if row['id'] == action['id'])
+    assert row['chat_dismissed_at'] == first.json()['chat_dismissed_at']
+    assert row['content_hash'] == action['content_hash']
+    assert row['status'] == 'pending'
+    assert not restored.evidence(job['id'])['outbox']
+    restored.decide(action['id'], 'reject', action['content_hash'])
+    assert restored.require('actions', action['id'])['status'] == 'rejected'
+
+
 async def test_chat_ambiguity_uses_persisted_candidates_and_gateway_executes_after_approval(gateway):
     first, second = reminder(gateway, '晨间喝水提醒'), reminder(gateway, '晚间喝水提醒', 14400)
     # A model that guesses one candidate cannot hide the other literal match.
