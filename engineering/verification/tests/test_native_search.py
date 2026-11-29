@@ -157,3 +157,70 @@ async def test_mixed_chat_searches_separately_and_preserves_the_local_tool(tmp_p
     assert model.calls == [False, True, False, False]
     assert "DeepSeek 原生搜索" in result
     assert len(gateway.db.all("SELECT id FROM records WHERE kind='memory'")) == 1
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject", "missing_tool", "unrelated"])
+async def test_short_reply_to_export_offer_with_native_search_enabled(tmp_path, decision):
+    content = "# 合并简报\n\n来源：[Python News](https://www.python.org/news/)。仅据搜索摘要。"
+    filename = "combined-brief.md"
+
+    class ExportModel:
+        def __init__(self):
+            self.calls = []
+
+        async def chat(self, **request):
+            native = bool(request["config"].get("native_search_request"))
+            self.calls.append(native)
+            if decision == "unrelated":
+                assert native
+                return Reply([{"type": "text", "text": "好的。"}])
+            assert not native
+            assert [tool["name"] for tool in request["tools"]] == ["propose_export"]
+            assert "准备吧" in request["messages"][2]["content"]
+            if decision == "missing_tool":
+                return Reply([{"type": "text", "text": "已经备好。"}])
+            return Reply([{"type": "tool_use", "id": "export", "name": "propose_export",
+                           "input": {"title": "合并简报", "filename": filename, "body": content}}])
+
+    model = ExportModel()
+    gateway = Gateway(ROOT, tmp_path, model, Clock())
+    gateway.settings.update({"api_key": "fake-model-key"})
+    config = gateway.job_config()
+    gateway.settings.save_native_search_check(gateway.settings.native_search_identity(config), "supported")
+    previous = gateway.chat("合并即可。导出目录在哪？", web_search_enabled=True)
+    offer = (f"导出目录是 Navi 项目下的 `data/exports`。我会准备合并的 Markdown 草案，"
+             f"文件名 `{filename}`，提交导出审批。\n\n要我现在准备草案吗？")
+    if decision == "unrelated":
+        offer = "可以先讨论简报的章节。要我现在准备草案吗？"
+    gateway.db.execute("UPDATE jobs SET status='succeeded',result=? WHERE id=?", (offer, previous["id"]))
+    gateway.db.execute(
+        "INSERT INTO messages(id,session_id,role,content,job_id,created) VALUES(?,?,'assistant',?,?,?)",
+        ("offer", previous["session_id"], offer, previous["id"], gateway.clock()),
+    )
+    job = gateway.chat("准备吧", previous["session_id"])
+    await gateway.run_one()
+    result = gateway.require("jobs", job["id"])
+    actions = gateway.db.all("SELECT * FROM actions WHERE job_id=?", (job["id"],))
+    assert not (tmp_path / "exports").exists()
+    assert not gateway.db.all("SELECT * FROM outbox")
+    if decision == "unrelated":
+        assert model.calls == [True] and not actions
+        return
+    if decision == "missing_tool":
+        assert model.calls == [False, False] and not actions
+        assert result["status"] == "failed" and result["error_code"] == "export_tool_missing"
+        return
+    assert model.calls == [False]
+    action, = actions
+    assert result["status"] == "succeeded" and "已提交" in result["result"]
+    assert (action["kind"], action["status"], action["target"], action["body"]) == (
+        "export", "pending", filename, content)
+    gateway.decide(action["id"], decision, action["content_hash"])
+    gateway.deliver()
+    if decision == "reject":
+        assert not (tmp_path / "exports").exists()
+        assert not gateway.db.all("SELECT * FROM outbox")
+        return
+    exported, = (tmp_path / "exports").iterdir()
+    assert exported.name == f"{action['id']}_{filename}"
+    assert exported.read_text() == content
