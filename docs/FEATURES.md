@@ -21,7 +21,7 @@
 | 排版、草稿和阅读位置 | JSON 回执与文本增量，无输入草稿管理 | 纯文本消息，运行期间按会话保存输入草稿 | 支持 GitHub Flavored Markdown 表格、任务列表和删除线；本机浏览器保存草稿、会话与阅读位置 |
 | 对话级公开网页搜索 | `web-search`、`chat --web-search`、`chat --no-web-search` | 对话下方的联网开关 | 输入框上方的联网开关 |
 | 原生搜索能力检查及第三方回退 | `check-native-search --wait`、`search-settings` | 设置中的原生搜索测试与第三方配置 | 设置中的原生搜索测试与第三方配置 |
-| 校园公告与未来 90 天 DDL | `campus`、`campus --refresh`，返回完整已读取列表 | 校园页完整列表与来源，F1「更新校园数据」；暂无登录入口 | Windows、macOS、桌面 Linux / WSLg 独立浏览器 CAS 登录；公告、DDL、来源链接和「显示更多」；三端统一 HTTP 采集完整公告与结构化日历，原始事实不依赖模型 |
+| 校园公告与未来 90 天 DDL | `campus`、`campus --refresh`，返回完整已读取列表；对话可查询登录状态、公告与 DDL | 校园页完整列表与来源，F1「更新校园数据」；暂无登录入口 | Windows、macOS、桌面 Linux / WSLg 独立浏览器 CAS 登录；公告、DDL、来源链接和「显示更多」；对话可查询状态、读取 DDL，并根据选定 DDL 创建站内提醒；三端统一 HTTP 采集完整公告与结构化日历，原始事实不依赖模型 |
 | 校园自动检查 | `campus-monitor` 查状态，`--enable/--disable` 启停，`--interval` 配周期；也可对话委托 | F1「启用/暂停校园自动检查」，默认每小时；也可对话委托 | 校园页设置周期并启停；也可对话委托。后台检测新公告、内容及截止变化、24 小时/1 小时临近截止 |
 | TIS 课表、考试、成绩与已选课程 | `tis --refresh` 同步；`tis --area timetable/exams/grades/courses --semester 学年:学期 --offset N` 查询；无 area 时返回四类快照及学期列表 | F1「同步 TIS」和四类「TIS」查询，展示当前学期；历史学期通过聊天或转 Web/CLI | 独立 TIS 区域、四类同步状态、学期切换、教学周筛选、原始排课文字及来源；成绩默认折叠 |
 | TIS 增量同步与变更提醒 | `tis-monitor --enable/--disable --interval 3600 --semester current`；默认不启用 | F1 单独启停 TIS 提醒，默认当前学期每小时；暂无周期/学期直接编辑入口 | 明确启用后检查新增、变更、移除；可选择跟随当前学期或固定学期，通知不含成绩数值 |

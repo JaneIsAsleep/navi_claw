@@ -4,12 +4,48 @@ import httpx
 import pytest
 
 from navi.gateway import Gateway
+from navi.agent import CAMPUS_CHAT_ACTION, CAMPUS_DEADLINE_QUERY
 from navi.model import AgentError, DeepSeek, Reply
 from navi.web import create_app
 from test_gateway import Clock, ROOT
 
 
 SOURCE = {"number": 1, "title": "Python News", "url": "https://www.python.org/news/", "snippet": "Release news"}
+
+
+def test_campus_questions_bypass_native_search_shortcut():
+    assert CAMPUS_CHAT_ACTION.search("我有什么DDL")
+    assert CAMPUS_CHAT_ACTION.search("我校园登录了吗")
+    assert CAMPUS_CHAT_ACTION.search("最近的Blackboard作业截止是什么时候")
+    assert CAMPUS_DEADLINE_QUERY.search("我有什么DDL")
+
+
+async def test_campus_deadline_question_requires_dashboard_tool(tmp_path, monkeypatch):
+    class CampusQuestionModel:
+        def __init__(self):
+            self.calls = []
+
+        async def chat(self, **request):
+            self.calls.append(request)
+            assert not request["config"].get("native_search_request")
+            if len(self.calls) == 1 and any(tool["name"] == "get_campus_dashboard" for tool in request["tools"]):
+                return Reply([{"type": "tool_use", "id": "campus", "name": "get_campus_dashboard", "input": {}}])
+            return Reply([{"type": "text", "text": "已经读取校园看板。"}])
+
+    model = CampusQuestionModel()
+    gateway = Gateway(ROOT, tmp_path, model, Clock())
+    gateway.settings.update({"api_key": "fake-model-key"})
+    config = gateway.job_config()
+    gateway.settings.save_native_search_check(gateway.settings.native_search_identity(config), "supported")
+
+    async def dashboard():
+        return {"logged_in": True, "recent_messages": [], "deadlines": []}
+
+    monkeypatch.setattr(gateway.campus, "dashboard", dashboard)
+    job = gateway.chat("我有什么 DDL？", new_session=True, web_search_enabled=True)
+    await gateway.run_one()
+    assert gateway.require("jobs", job["id"])["status"] == "succeeded"
+    assert gateway.db.one("SELECT id FROM tool_calls WHERE job_id=? AND name='get_campus_dashboard'", (job["id"],))
 
 
 @pytest.mark.parametrize("protocol", ["messages", "chat_completions"])

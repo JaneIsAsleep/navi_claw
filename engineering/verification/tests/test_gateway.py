@@ -136,6 +136,75 @@ async def test_export_is_written_as_utf8_bytes(g):
     assert (g.directory / "exports" / f"{action['id']}_utf8.md").read_bytes() == "中文内容 ✅\n第二行".encode("utf-8")
 
 
+async def test_campus_deadline_tool_creates_a_reminder_from_live_deadline(g, monkeypatch):
+    deadline = {
+        "id": "calendar:course:deadline-1",
+        "title": "程序设计作业",
+        "due_at": g.clock() + 3600,
+        "due_label": "今天 20:00",
+        "url": "https://bb.sustech.edu.cn/deadline/1",
+    }
+
+    async def dashboard():
+        return {"deadlines": [deadline], "recent_messages": []}
+
+    monkeypatch.setattr(g.campus, "dashboard", dashboard)
+    job = g.chat("根据这个校园截止事项提前 30 分钟提醒我")
+    result = await Agent(g).call_tool(
+        job,
+        g.job_config(),
+        "schedule_campus_deadline",
+        {
+            "deadline_id": deadline["id"],
+            "title": "程序设计作业截止提醒",
+            "instruction": "提醒我检查并提交程序设计作业",
+            "remind_before_minutes": 30,
+        },
+    )
+    assert result["campus_deadline"]["id"] == deadline["id"]
+    assert result["next_due"] == deadline["due_at"] - 1800
+    assert g.snapshot()["schedules"][0]["kind"] == "once"
+
+
+async def test_campus_deadline_confirmation_can_create_multiple_reminders(g, monkeypatch):
+    deadlines = [
+        {
+            "id": "announcement:course:one",
+            "title": "作业一",
+            "course": "课程 A",
+            "due_at": g.clock() + 7200,
+            "due_label": "今天 22:00",
+            "time_precision": "minute",
+        },
+        {
+            "id": "announcement:course:two",
+            "title": "作业二",
+            "course": "课程 B",
+            "due_at": g.clock() + 10800,
+            "due_label": "今天 23:00",
+            "time_precision": "minute",
+        },
+    ]
+
+    async def dashboard():
+        return {"logged_in": True, "recent_messages": [], "deadlines": deadlines}
+
+    monkeypatch.setattr(g.campus, "dashboard", dashboard)
+    job = g.chat("确认按这个方案创建提醒")
+    result = await Agent(g).call_tool(
+        job,
+        g.job_config(),
+        "schedule_campus_deadlines",
+        {
+            "deadline_ids": [row["id"] for row in deadlines],
+            "remind_before_minutes": 60,
+        },
+    )
+    assert len(result["schedules"]) == 2
+    assert len(g.snapshot()["schedules"]) == 2
+    assert sorted(row["title"] for row in g.snapshot()["schedules"]) == ["课程 A：作业一", "课程 B：作业二"]
+
+
 async def test_edited_action_requires_current_hash_and_export_is_idempotent(g):
     job = g.chat("创建文档"); await g.run_one()
     original = g.propose(job["id"], "export", "文档", "文件.md", "旧内容")
