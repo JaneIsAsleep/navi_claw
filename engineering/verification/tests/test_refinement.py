@@ -41,7 +41,7 @@ def test_legacy_migration_preserves_history_and_adds_one_protected_main(tmp_path
     assert first.require("sessions", "old")["kind"] == "secondary"
     assert first.messages("old")[0]["content"] == "正文"
     assert first.require("sessions", "old")["summary"] == "旧摘要"
-    assert first.db.one("PRAGMA user_version")["user_version"] == 5
+    assert first.db.one("PRAGMA user_version")["user_version"] == 6
     with sqlite3.connect(tmp_path / "navi.before-refinement.sqlite3") as backup:
         assert backup.execute("SELECT title FROM sessions WHERE id='old'").fetchone()[0] == "旧话题"
         assert backup.execute("PRAGMA user_version").fetchone()[0] == 0
@@ -163,7 +163,7 @@ def test_deletion_waits_for_irreversible_export_and_preserves_completed_file(g, 
     @contextmanager
     def blocked_open(path, *args, **kwargs):
         with original_open(path, *args, **kwargs) as stream:
-            if path.name.endswith("_outline.md") and args == ("x",):
+            if path.name.endswith("_outline.md") and args in {("x",), ("xb",)}:
                 writing.set()
                 assert release.wait(5)
             yield stream

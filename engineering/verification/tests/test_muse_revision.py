@@ -418,7 +418,7 @@ async def test_confirm_only_saves_unique_persisted_draft(g):
 
 def test_migration_backups_are_sequential_and_never_overwritten(g):
     import sqlite3
-    assert g.db.one('PRAGMA user_version')['user_version']==5
+    assert g.db.one('PRAGMA user_version')['user_version']==6
     for version in (3,4):
         path=g.directory/f'navi.before-muse-revision-v{version}.sqlite3'
         with sqlite3.connect(path) as conn:assert conn.execute('PRAGMA user_version').fetchone()[0]==version-1

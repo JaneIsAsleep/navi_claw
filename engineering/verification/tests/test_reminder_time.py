@@ -5,12 +5,18 @@ from zoneinfo import ZoneInfo
 import httpx
 import pytest
 
-from navi.gateway import Gateway
+from navi.gateway import Gateway as NaviGateway
 from navi.model import Reply
 from navi.reminder_time import reminder_timing
 from navi.web import create_app
 from test_gateway import ROOT
 from test_item_edits import edit_model, review
+
+
+def Gateway(*args, **kwargs):
+    gateway = NaviGateway(*args, **kwargs)
+    gateway.settings.update({"daily_requests": 0, "daily_tokens": 0})
+    return gateway
 
 
 def stamp(zone, year, month, day, hour, minute=0):

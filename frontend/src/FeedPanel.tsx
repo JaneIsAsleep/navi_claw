@@ -1,13 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { BookOpen, Code2, FlaskConical, MessageCircle, Orbit, Radio, Sparkles } from 'lucide-react'
-import { api, time, type FeedImage, type Item } from './data'
+import { api, browserTimezone, time, type FeedImage, type Item } from './data'
 import { Markdown } from './Markdown'
 import s from './App.module.css'
 
 type Page = { items: Item[]; next_cursor: string | null }
 const icons = { ai: Sparkles, code: Code2, space: Orbit, science: FlaskConical, learning: BookOpen, general: Radio }
 const byDate = (a: Item, b: Item) => b.created - a.created || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)
-const date = (created: number) => new Date(created * 1000).toLocaleDateString('zh-CN', { timeZone: 'Asia/Taipei', year: 'numeric', month: 'long', day: 'numeric' })
+const date = (created: number) => new Date(created * 1000).toLocaleDateString('zh-CN', { timeZone: browserTimezone(), year: 'numeric', month: 'long', day: 'numeric' })
 
 export function FeedPanel({ snapshot, header, active, layoutKey, scrollRef, initialTop, position, discuss, detail, showImage }: { snapshot: Item[]; header: ReactNode; active: boolean; layoutKey: string; scrollRef: RefObject<HTMLElement | null>; initialTop: number; position: (top: number) => void; discuss: (row: Item) => void; detail: (row: Item) => void; showImage: (image: FeedImage, trigger: HTMLElement) => void }) {
   const [rows, setRows] = useState<Item[]>(snapshot)

@@ -118,6 +118,24 @@ async def test_daily_policy_auto_sends_only_internal_notifications(g):
     assert approval["actor"] == "policy" and "用户已授权" in approval["basis"]
 
 
+def test_default_budget_and_corrupt_credentials_are_safe(g):
+    defaults = Gateway(ROOT, g.directory / "defaults", Model(), Clock()).settings
+    settings = defaults.current()
+    assert settings["daily_requests"] == 100
+    assert settings["daily_tokens"] == 100000
+    defaults.key_path.write_bytes(b'{"broken":')
+    assert defaults.credentials() == {}
+    assert not defaults.public()["api_key_configured"]
+
+
+async def test_export_is_written_as_utf8_bytes(g):
+    job = g.chat("准备导出")
+    action = g.propose(job["id"], "export", "中文成果", "utf8.md", "中文内容 ✅\n第二行")
+    g.decide(action["id"], "approve", action["content_hash"])
+    g.deliver()
+    assert (g.directory / "exports" / f"{action['id']}_utf8.md").read_bytes() == "中文内容 ✅\n第二行".encode("utf-8")
+
+
 async def test_edited_action_requires_current_hash_and_export_is_idempotent(g):
     job = g.chat("创建文档"); await g.run_one()
     original = g.propose(job["id"], "export", "文档", "文件.md", "旧内容")

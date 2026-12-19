@@ -22,8 +22,8 @@ DEFAULTS = {
     "max_model_calls": 5,
     "max_tool_calls": 10,
     "max_output_tokens": 4096,
-    "daily_requests": 0,
-    "daily_tokens": 0,
+    "daily_requests": 100,
+    "daily_tokens": 100000,
     "input_price_per_million": 0,
     "output_price_per_million": 0,
     "price_currency": "USD",
@@ -97,7 +97,11 @@ class Settings:
 
     def credentials(self):
         if self.key_path.exists():
-            return json.loads(self.key_path.read_text())
+            try:
+                value = json.loads(self.key_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                return {}
+            return value if isinstance(value, dict) else {}
         return {}
 
     def api_key(self, config=None):
@@ -275,7 +279,7 @@ class Settings:
     def write_credentials(self, credentials):
         temporary = self.key_path.with_suffix(".json.tmp")
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(descriptor, "w") as stream:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(credentials, stream)
         os.chmod(temporary, 0o600)
         temporary.replace(self.key_path)

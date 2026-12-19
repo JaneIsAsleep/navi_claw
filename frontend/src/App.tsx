@@ -53,6 +53,7 @@ export default function App() {
   const [idea, setIdea] = useState<Item | null>(null)
   const [sourcesOpen, setSourcesOpen] = useState(false)
   const [completedOpen, setCompletedOpen] = useState(false)
+  const browserZone = browserTimezone()
   const [goalCategory, setGoalCategory] = useState<{ id: string; label: string } | null>(null)
   const [completedRows, setCompletedRows] = useState<Record<string, Item>>({})
   const completionTimers = useRef<Record<string, number>>({})
@@ -99,6 +100,7 @@ export default function App() {
   const assistantTrigger = useRef<HTMLElement | null>(null)
   const menuTrigger = useRef<HTMLElement | null>(null)
   const positions = useRef<Record<string, number>>(readingPositions())
+  const syncedBrowserZone = useRef('')
   const loadedSession = useRef('')
   const poll = useRef<() => Promise<void>>(async () => {})
   const goalSetup: GoalSetup = (() => { try { return JSON.parse((state?.sessions.find(row => row.id === sessionId) || openedSession)?.goal_setup_json || '{}') } catch { return {} } })()
@@ -169,7 +171,20 @@ export default function App() {
   }
   async function refresh() {
     try {
-      const value = await api<State>('/state?feed_limit=20')
+      let value = await api<State>('/state?feed_limit=20')
+      if (browserZone && syncedBrowserZone.current !== browserZone) {
+        if (value.settings.timezone === browserZone) {
+          syncedBrowserZone.current = browserZone
+        } else {
+          try {
+            const settings = await api<Config>('/settings', 'PUT', { timezone: browserZone })
+            value = { ...value, settings }
+            syncedBrowserZone.current = browserZone
+          } catch {
+            // Keep showing the current state and retry the synchronization on the next poll.
+          }
+        }
+      }
       setState(value); setConnected(true); setConfig(current => current || value.settings)
       if (!initialized.current) {
         initialized.current = true
@@ -599,10 +614,10 @@ export default function App() {
             <label>{searchProviders[config.web_search_provider]} API 密钥<input type="password" autoComplete="new-password" maxLength={256} value={searchKey} onChange={event => setSearchKey(event.target.value)} placeholder="留空保留此服务的密钥" /></label>
             <p className={s.subtle}>在输入框上方为当前对话开启联网。原生搜索未验证或失败时，可使用这里配置的服务。各服务的密钥独立保存。</p>
             <button type="submit" className={s.secondary} disabled={working}>保存联网搜索设置</button>
-            <h2>提醒与授权</h2><label>普通站内提醒<select value={config.notification_policy} onChange={event => setConfig({ ...config, notification_policy: event.target.value })}><option value="daily">日常：按已有授权自动发送</option><option value="strict">严格：每条提醒人工审批</option></select></label><p className={s.subtle}>导出文件始终先审批。未批准内容不会进入 Outbox。</p><p className={s.subtle}>网页提醒时区：{browserTimezone() || config.timezone}（{browserTimezone() ? '浏览器' : '备用设置'}）</p><label>命令行、后台和网页备用时区<input value={config.timezone} onChange={event => setConfig({ ...config, timezone: event.target.value })} /></label>
+            <h2>提醒与授权</h2><label>普通站内提醒<select value={config.notification_policy} onChange={event => setConfig({ ...config, notification_policy: event.target.value })}><option value="daily">日常：按已有授权自动发送</option><option value="strict">严格：每条提醒人工审批</option></select></label><p className={s.subtle}>导出文件始终先审批。未批准内容不会进入 Outbox。</p><p className={s.subtle}>网页、后台和动态消息统一使用浏览器时区。CLI 和 TUI 会沿用最近一次网页同步的时区。</p><label>当前时区<input value={browserZone || config.timezone} readOnly={Boolean(browserZone)} onChange={event => setConfig({ ...config, timezone: event.target.value })} /></label>
             <h2>隐私与运行</h2><p>模型调用会将本次有效会话、摘要、记忆、目标和引用资料发给配置的模型服务。停用记忆影响以后的调用。</p><p>Windows 使用 start-windows.cmd 启动、stop-windows.cmd 停止；macOS/Linux 使用 start.command 启动、stop.command 停止。启动终端与浏览器可以关闭。电脑休眠期间无法实时执行，恢复后每个调度最多补做一次。</p>
             {state && <><h2>今日使用</h2><p>{state.usage.requests} 次请求 · {state.usage.input_tokens + state.usage.output_tokens} tokens</p><p className={s.subtle}>{state.usage.cost_configured ? '按当前费率粗估 ' + state.usage.estimated_cost.toFixed(4) + ' ' + state.usage.currency : '尚未配置费率，以服务商账单为准。'}</p></>}
-            <details className={s.advanced}><summary>预算与调用限制</summary><p className={s.subtle}>每日上限设为 0 时不设置本地日累计上限；每个作业的调用次数和执行期限仍有限制。</p><div className={s.fieldPair}>{[['request_timeout', '请求超时，秒'], ['job_timeout', '作业期限，秒'], ['max_model_calls', '单作业模型调用次数'], ['max_tool_calls', '单作业工具调用次数'], ['max_output_tokens', '输出 token 上限'], ['daily_requests', '每日请求上限'], ['daily_tokens', '每日 token 上限'], ['input_price_per_million', '每百万输入 token 费率'], ['output_price_per_million', '每百万输出 token 费率']].map(([key, label]) => <label key={key}>{label}<input type="number" min={key.includes('price') || key.startsWith('daily_') ? 0 : 1} step="any" value={Number(config[key])} onChange={event => setConfig({ ...config, [key]: Number(event.target.value) })} /></label>)}</div></details>
+            <details className={s.advanced}><summary>预算与调用限制</summary><p className={s.subtle}>每日默认上限为 100 次请求和 100000 tokens。设置为 0 时不设置本地日累计上限；每个作业的调用次数和执行期限仍有限制。</p><div className={s.fieldPair}>{[['request_timeout', '请求超时，秒'], ['job_timeout', '作业期限，秒'], ['max_model_calls', '单作业模型调用次数'], ['max_tool_calls', '单作业工具调用次数'], ['max_output_tokens', '输出 token 上限'], ['daily_requests', '每日请求上限'], ['daily_tokens', '每日 token 上限'], ['input_price_per_million', '每百万输入 token 费率'], ['output_price_per_million', '每百万输出 token 费率']].map(([key, label]) => <label key={key}>{label}<input type="number" min={key.includes('price') || key.startsWith('daily_') ? 0 : 1} step="any" value={Number(config[key])} onChange={event => setConfig({ ...config, [key]: Number(event.target.value) })} /></label>)}</div></details>
             <details className={s.advanced}><summary>高级设置与运行记录</summary><label>模型<input value={config.model} onChange={event => setConfig({ ...config, model: event.target.value })} /></label><label>简报工作流<select value={config.workflow} onChange={event => setConfig({ ...config, workflow: event.target.value })}><option value="priority_briefing">重要事项</option><option value="deadline_briefing">临近截止事项</option></select></label><label>费用货币<input value={String(config.price_currency)} onChange={event => setConfig({ ...config, price_currency: event.target.value })} /></label><button type="button" className={s.textButton} onClick={() => void history('/audit')}>完整运行记录</button><button type="button" className={s.textButton} disabled={!sessionId || !!busy} onClick={() => { navigate('chat'); saveDraft('请压缩当前会话，保留目标和未完成工作', references, 'compact'); setNotice('发送后将调用模型压缩，原始历史仍保留。') }}>准备手动压缩当前对话</button></details>
           </form>}
         </>}

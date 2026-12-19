@@ -369,8 +369,9 @@ def test_v5_migration_preserves_success_history_and_restores_only_latest_transpo
     g.db.execute('PRAGMA user_version=4')
     (g.directory / 'backups/navi.before-muse-revision-v5.sqlite3').unlink()
     upgraded = Gateway(ROOT, g.directory, Model(), g.clock)
-    assert upgraded.db.one('PRAGMA user_version')['user_version'] == 5
-    assert upgraded.settings.current()['daily_requests'] == upgraded.settings.current()['daily_tokens'] == 0
+    assert upgraded.db.one('PRAGMA user_version')['user_version'] == 6
+    assert upgraded.settings.current()['daily_requests'] == 300
+    assert upgraded.settings.current()['daily_tokens'] == 300000
     assert upgraded.require('jobs', feed['id']) == before_feed
     assert upgraded.require('jobs', idea['id'])['status'] == 'pending'
     assert upgraded.require('jobs', idea['id'])['error_code'] == 'model_transport_error'

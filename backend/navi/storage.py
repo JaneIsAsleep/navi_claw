@@ -79,6 +79,7 @@ class Database:
         self.migrate(3, {"sessions": {"display_abstract": "TEXT NOT NULL DEFAULT ''"}})
         self.migrate(4, {"sessions": {"goal_setup_json": "TEXT NOT NULL DEFAULT '{}'"}, "messages": {"interaction_json": "TEXT NOT NULL DEFAULT '{}'"}})
         self.migrated_v5 = self.migrate(5, {'jobs': {'error_code': "TEXT NOT NULL DEFAULT ''", 'recovery_count': 'INTEGER NOT NULL DEFAULT 0'}}, self.migrate_v5_data)
+        self.migrate(6, {}, self.migrate_v6_data)
 
     def migrate(self, version, migrations, update_data=None):
         with closing(self.connect()) as conn:
@@ -104,8 +105,9 @@ class Database:
 
     def migrate_v5_data(self, conn):
         old = {row['key']: json.loads(row['value']) for row in conn.execute("SELECT * FROM settings WHERE key IN ('daily_requests','daily_tokens')")}
-        for key in ('daily_requests', 'daily_tokens'):
-            conn.execute("INSERT INTO settings VALUES(?,'0') ON CONFLICT(key) DO UPDATE SET value='0'", (key,))
+        for key, default in (('daily_requests', 100), ('daily_tokens', 100000)):
+            value = old.get(key, default)
+            conn.execute("INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, packed(value)))
         conn.execute("UPDATE jobs SET error_code='daily_budget_exhausted' WHERE error='已达到每日调用预算，请在设置中查看或调整限制'")
         conn.execute("UPDATE jobs SET error_code='model_transport_error' WHERE error='DeepSeek 请求超时或网络连接失败'")
         marked = [row['id'] for row in conn.execute("SELECT id FROM records WHERE kind='feed' AND json_extract(payload,'$.origin') IS NULL")]
@@ -114,6 +116,16 @@ class Database:
         if has_generated:
             conn.execute("UPDATE records SET payload=json_set(payload,'$.display_state','hidden_legacy') WHERE kind='feed' AND json_extract(payload,'$.display_state')='legacy'")
         conn.execute("INSERT INTO audit(kind,data,created) VALUES('migration.v5',?,?)", (packed({'previous_daily_limits': old, 'legacy_feed_ids': marked, 'hidden_after_generated': bool(has_generated)}), time.time()))
+
+    def migrate_v6_data(self, conn):
+        row = conn.execute("SELECT data FROM audit WHERE kind='migration.v5' ORDER BY id DESC LIMIT 1").fetchone()
+        if not row:
+            return
+        data = json.loads(row["data"])
+        if data.get("previous_daily_limits"):
+            return
+        conn.execute("UPDATE settings SET value=? WHERE key='daily_requests' AND json_extract(value,'$')=0", (packed(100),))
+        conn.execute("UPDATE settings SET value=? WHERE key='daily_tokens' AND json_extract(value,'$')=0", (packed(100000),))
 
     def connect(self):
         conn = sqlite3.connect(self.path, timeout=10)

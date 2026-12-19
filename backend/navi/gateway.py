@@ -1271,12 +1271,13 @@ class Gateway:
                         folder.mkdir(exist_ok=True)
                         path = folder / f"{payload['id']}_{payload['target']}"
                         # A crash after file creation can be reconciled by its immutable ID and exact bytes.
+                        expected_bytes = payload["body"].encode("utf-8")
                         if path.exists():
-                            if path.read_text() != payload["body"]:
+                            if path.read_bytes() != expected_bytes:
                                 raise ValueError("导出文件存在且内容不同，需要人工核查")
                         else:
-                            with path.open("x") as stream:
-                                stream.write(payload["body"])
+                            with path.open("xb") as stream:
+                                stream.write(expected_bytes)
                         target = path.name
                         artifact = {"title": payload["title"], "body": payload["body"], "filename": target, "job_id": payload["job_id"], "action_id": payload["id"]}
                         if action["source_session_id"]:
