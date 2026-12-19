@@ -121,11 +121,28 @@ async def test_daily_policy_auto_sends_only_internal_notifications(g):
 def test_default_budget_and_corrupt_credentials_are_safe(g):
     defaults = Gateway(ROOT, g.directory / "defaults", Model(), Clock()).settings
     settings = defaults.current()
-    assert settings["daily_requests"] == 100
-    assert settings["daily_tokens"] == 100000
+    assert settings["daily_requests"] == 1000
+    assert settings["daily_tokens"] == 10000000
     defaults.key_path.write_bytes(b'{"broken":')
     assert defaults.credentials() == {}
     assert not defaults.public()["api_key_configured"]
+
+
+@pytest.mark.parametrize('old,expected', [
+    ((100, 100000), (1000, 10000000)),
+    ((0, 0), (0, 0)),
+    ((50, 100000), (50, 100000)),
+    ((100, 250000), (100, 250000)),
+])
+def test_daily_limits_upgrade_once(g, old, expected):
+    g.settings.update(dict(zip(('daily_requests', 'daily_tokens'), old)))
+    g.db.execute('PRAGMA user_version=6')
+    upgraded = Gateway(ROOT, g.directory, Model(), g.clock)
+    settings = upgraded.job_config()
+    assert (settings['daily_requests'], settings['daily_tokens']) == expected
+    upgraded.settings.update({'daily_requests': 100, 'daily_tokens': 100000})
+    saved = Gateway(ROOT, g.directory, Model(), g.clock).settings.public()
+    assert (saved['daily_requests'], saved['daily_tokens']) == (100, 100000)
 
 
 async def test_export_is_written_as_utf8_bytes(g):

@@ -8,10 +8,18 @@ from .storage import packed
 
 
 ITEM_EDIT = 'item_edit'
-KINDS = ('goal', 'reminder')
+KINDS = ('goal', 'reminder', 'memory')
 STATES = ('active', 'paused', 'completed', 'cancelled')
-FIELDS = {'goal': {'title', 'body', 'next_step', 'state'}, 'reminder': {'title', 'instruction', 'next_due', 'state'}}
+FIELDS = {'goal': {'title', 'body', 'next_step', 'state'}, 'reminder': {'title', 'instruction', 'next_due', 'state'},
+          'memory': {'title', 'body', 'enabled'}}
+KIND_LABELS = {'goal': '目标', 'reminder': '提醒', 'memory': '记忆'}
 PAGE_SIZE = 24
+ENDED_REMINDERS = (
+    'SELECT s.*,t.title,t.instruction,t.state,t.session_id,t.goal_id,t.updated AS task_updated '
+    'FROM schedules s JOIN tasks t ON t.id=s.task_id '
+    "WHERE t.state IN ('completed','cancelled') AND s.kind IN ('once','recurring') "
+    'AND s.enabled=0 AND s.removed_from_reminders=0'
+)
 REMINDER_ROWS = (
     'SELECT s.*,t.title,t.instruction,t.state,t.session_id,t.goal_id,t.updated AS task_updated '
     'FROM schedules s JOIN tasks t ON t.id=s.task_id '
@@ -28,6 +36,10 @@ def search_edit_targets(gateway, kind, query, offset, session_id, timezone):
         rows = gateway.db.all("SELECT id,payload FROM records WHERE kind='goal' AND COALESCE(json_extract(payload,'$.state'),'active')<>'cancelled' ORDER BY updated DESC,id")
         rows = [{**json.loads(row['payload']), 'id': row['id']} for row in rows]
         text_fields = ('body', 'next_step')
+    elif kind == 'memory':
+        rows = gateway.db.all("SELECT id,payload FROM records WHERE kind='memory' ORDER BY updated DESC,id")
+        rows = [{**json.loads(row['payload']), 'id': row['id']} for row in rows]
+        text_fields = ('body',)
     else:
         rows = gateway.db.all(REMINDER_ROWS + ' ORDER BY s.updated DESC,s.id')
         text_fields = ('instruction',)
@@ -43,6 +55,8 @@ def search_edit_targets(gateway, kind, query, offset, session_id, timezone):
         candidate = {'id': row['id'], 'title': row['title'], 'state': row.get('state', 'active'),
                      'in_this_chat': row.get('session_id') == session_id}
         candidate.update({field: (row.get(field) or '')[:240] for field in text_fields})
+        if kind == 'memory':
+            candidate['enabled'] = row.get('enabled', True)
         if kind == 'reminder':
             candidate['next_local'] = datetime.fromtimestamp(row['next_due'], zone).isoformat(timespec='minutes')
             candidate['interval_seconds'] = row['interval_seconds']
@@ -53,10 +67,13 @@ def search_edit_targets(gateway, kind, query, offset, session_id, timezone):
 
 
 def current_item(gateway, kind, identity, *, conn=None):
-    if kind == 'goal':
-        row = gateway.db.one("SELECT * FROM records WHERE id=? AND kind='goal'", (identity,), conn=conn)
+    if kind in {'goal', 'memory'}:
+        row = gateway.db.one("SELECT * FROM records WHERE id=? AND kind=?", (identity, kind), conn=conn)
         if row:
             values = json.loads(row['payload'])
+            if kind == 'memory':
+                values.setdefault('enabled', True)
+                return row, values
             if values.setdefault('state', 'active') != 'cancelled':
                 return row, values
     elif kind == 'reminder':
@@ -111,6 +128,9 @@ def validate_changes(kind, changes, *, conversational=False):
         elif key == 'state':
             if value not in STATES:
                 raise ValueError('状态无效。')
+        elif key == 'enabled':
+            if type(value) is not bool:
+                raise ValueError('记忆启用状态无效。')
         else:
             maximum = 300 if key in {'title', 'when'} else 20000
             if not isinstance(value, str) or len(value) > maximum or key in {'title', 'when', 'instruction'} and not value.strip():
@@ -160,8 +180,8 @@ def apply_item_edit(gateway, conn, target, body, stop_ids):
         raise ValueError('原记录在审批期间已变化。请重新发起修改并审批。')
     if 'next_due' in changes and changes['next_due'] <= gateway.clock():
         raise ValueError('批准的时间已经过去。请重新指定新的提醒时间。')
-    if kind == 'goal':
-        gateway.record('goal', {**json.loads(row['payload']), **changes}, target, conn=conn, stop_ids=stop_ids)
+    if kind in {'goal', 'memory'}:
+        gateway.record(kind, {**json.loads(row['payload']), **changes}, target, conn=conn, stop_ids=stop_ids)
     else:
         values = dict(changes)
         state = values.pop('state', None)

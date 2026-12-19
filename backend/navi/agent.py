@@ -6,9 +6,10 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 from urllib.parse import urlsplit
 
-from .item_edits import ITEM_EDIT, KINDS, PAGE_SIZE, STATES, name_key, search_edit_targets, validate_changes
+from .item_edits import ITEM_EDIT, KIND_LABELS, KINDS, PAGE_SIZE, STATES, name_key, search_edit_targets, validate_changes
 from .campus import CampusError, TOOL_TEXT_LIMIT
 from .campus_dashboard import CAMPUS_TZ
+from .batch_chat import batch_reply, inventory_reply
 from .model import AgentError
 from .reminder_time import CLOCK, DATE, RELATIVE, finite_number, has_time_reply, number, reminder_timing
 from .storage import packed, uid
@@ -59,6 +60,8 @@ def validate_tool_value(value, rule):
         valid = isinstance(value, str) and len(value) <= rule.get('maxLength', 20000)
         if valid and 'pattern' in rule:
             valid = bool(re.fullmatch(rule['pattern'], value))
+    elif kind == 'boolean':
+        valid = type(value) is bool
     elif kind in {'number', 'integer'}:
         valid = finite_number(value) and (kind == 'number' or type(value) is int)
         if valid and 'minimum' in rule:
@@ -93,7 +96,7 @@ TOOLS = [
     tool("web_search", "搜索公开网页，适用于时效性事实或用户要求查证时。使用当前搜索服务适合的简短关键词，只包含所需的公开信息，不发送个人信息、会话、记忆或密钥。每轮一次，返回摘要和来源链接，不代表已阅读全文。", {"query": {"type": "string", "maxLength": 250}}, ["query"]),
     tool("remember", "仅在用户明确要求记住时保存个人记忆。", {"title": TEXT, "body": TEXT}, ["title", "body"]),
     tool("create_goal", "用户明确要求创建目标时保存目标与下一步。", {"title": TEXT, "body": TEXT, "next_step": TEXT}, ["title", "body", "next_step"]),
-    tool("find_edit_targets", "在本机查询已有目标或提醒。query 优先填用户提到的短名称或内容片段；别称可能返回候选清单，按意图和上下文比较。query 为空时浏览清单。next_offset 可继续查询。", {"kind": ITEM_KIND, "query": {"type": "string", "maxLength": 300}, "offset": {"type": "integer", "minimum": 0}}, ["kind", "query"]),
+    tool("find_edit_targets", "在本机查询已有目标、提醒或记忆。query 优先填用户提到的短名称或内容片段；别称可能返回候选清单，按意图和上下文比较。query 为空时浏览清单。next_offset 可继续查询。", {"kind": ITEM_KIND, "query": {"type": "string", "maxLength": 300}, "offset": {"type": "integer", "minimum": 0}}, ["kind", "query"]),
     tool("propose_item_edit", "为已有记录准备修改审批。先用 find_edit_targets 查询，candidate_ids 列出所有合理候选，零项表示查无匹配，多项会请用户选择。只提交用户指定的字段。title 是新标题；目标用 body 或 next_step，提醒用 instruction 或 when。when 只写用户指定的新时间，如晚上9点，不含旧时间或正文。明确要求暂停、恢复、完成或取消才传 state。", {"kind": ITEM_KIND, "candidate_ids": {"type": "array", "items": OBJECT_ID, "maxItems": PAGE_SIZE, "uniqueItems": True}, "title": TEXT, "body": TEXT, "next_step": TEXT, "instruction": TEXT, "when": TEXT, "state": {"type": "string", "enum": list(STATES)}}, ["kind", "candidate_ids"]),
     tool("choose_edit_target", "用户明确选择上一轮列出的对象时，传该候选的真实 id。该操作生成审批，原提案的字段和新值由系统保留。", {"id": OBJECT_ID}, ["id"]),
     tool("update_goal", "兼容已有明确指令。准备目标修改审批，绝不直接改写记录。", {"id": TEXT, "title": TEXT, "body": TEXT, "next_step": TEXT, "state": {"type": "string", "enum": ["active", "paused", "completed"]}}, []),
@@ -860,7 +863,7 @@ class Agent:
     def edit_reply(self, result):
         if result['status'] == 'pending_approval':
             return f"已准备审批。请核对下方的{result['title']}，选择批准执行或拒绝。"
-        label = '目标' if result['kind'] == 'goal' else '提醒'
+        label = KIND_LABELS[result['kind']]
         if result['status'] == 'no_match':
             return f'没有找到符合描述的{label}。你可以补充内容、时间或相关话题。'
         entries = []
@@ -1184,6 +1187,11 @@ class Agent:
                 },
             }
         elif name == "schedule_campus_deadlines":
+            if not arguments["deadline_ids"]:
+                raise ValueError("请选择至少一项校园截止事项。")
+            if (job['kind'] != 'chat' or job['task_id'] or
+                    not re.fullmatch(r'(?:确认|同意|可以|好的?|就按这个方案|按这个方案)(?:按这个方案)?(?:创建(?:提醒|站内提醒)?)?[。！! ]*', job['input'].strip())):
+                raise ValueError("请先让用户确认本轮校园提醒方案。")
             try:
                 dashboard = await self.g.campus.dashboard()
             except CampusError as error:
@@ -1196,6 +1204,8 @@ class Agent:
             prepared = []
             for deadline in selected:
                 due_at = deadline["due_at"]
+                if deadline.get("time_precision") == "date" and not date_default_time:
+                    raise ValueError("有事项只提供了日期，请先指定默认截止时刻。")
                 if deadline.get("time_precision") == "date" and date_default_time:
                     hour, minute = map(int, date_default_time.split(":"))
                     local = datetime.fromtimestamp(due_at, CAMPUS_TZ).replace(hour=hour, minute=minute, second=0, microsecond=0)
@@ -1204,29 +1214,30 @@ class Agent:
                 if next_due <= self.g.clock():
                     raise ValueError(f"校园截止事项「{deadline['title']}」距离现在不足指定提前时间。")
                 prepared.append((deadline, next_due))
-            schedules = []
-            for deadline, next_due in prepared:
-                title = f"{deadline.get('course') + '：' if deadline.get('course') else ''}{deadline['title']}"[:300]
-                schedules.append(self.g.schedule({
-                    "title": title,
-                    "instruction": f"提醒我处理校园截止事项：{deadline['title']}",
-                    "kind": "once",
-                    "next_due": next_due,
-                    "session_id": job["session_id"],
-                }))
-            result = {
-                "schedules": schedules,
-                "campus_deadlines": [
-                    {
-                        "id": deadline["id"],
-                        "title": deadline["title"],
+            with self.g.db.transaction() as conn:
+                saved = conn.execute("SELECT result FROM tool_calls WHERE job_id=? AND name=? "
+                                     "AND json_extract(result,'$.schedules') IS NOT NULL", (job['id'], name)).fetchone()
+                if saved:
+                    return json.loads(saved['result'])
+                if self.g.require('jobs', job['id'], conn=conn)['status'] == 'cancelled':
+                    raise asyncio.CancelledError
+                result = {"schedules": [], "campus_deadlines": []}
+                for deadline, next_due in prepared:
+                    title = f"{deadline.get('course') + '：' if deadline.get('course') else ''}{deadline['title']}"[:300]
+                    result["schedules"].append(self.g.schedule({
+                        "title": title, "instruction": f"提醒我处理校园截止事项：{deadline['title']}",
+                        "kind": "once", "next_due": next_due, "session_id": job["session_id"],
+                    }, conn=conn))
+                    result["campus_deadlines"].append({
+                        "id": deadline["id"], "title": deadline["title"],
                         "due_at": next_due + arguments["remind_before_minutes"] * 60,
-                        "due_label": deadline.get("due_label", ""),
-                        "url": deadline.get("url", ""),
-                    }
-                    for deadline, next_due in prepared
-                ],
-            }
+                        "due_label": deadline.get("due_label", ""), "url": deadline.get("url", ""),
+                    })
+                identity = uid()
+                conn.execute("INSERT INTO tool_calls VALUES(?,?,?,?,?,?)",
+                             (identity, job['id'], name, packed(arguments), packed(result), self.g.clock()))
+                self.g.db.event('tool.completed', {'tool_call_id': identity, 'name': name}, job['id'], self.g.clock(), conn=conn)
+            return result
         elif name == "configure_campus_monitor":
             try:
                 result = (self.g.campus_monitor.status() if arguments["operation"] == "status" else
@@ -1277,8 +1288,8 @@ class Agent:
             matches = self.edit_candidates(job, kind, arguments['candidate_ids'])
             changes = {key: value for key, value in arguments.items() if key not in {'kind', 'candidate_ids'}}
             fields = {'标题': 'title', '名称': 'title', '下一步': 'next_step', '描述': 'body',
-                      '内容': 'body' if kind == 'goal' else 'instruction',
-                      '正文': 'body' if kind == 'goal' else 'instruction', '指令': 'instruction'}
+                      '内容': 'instruction' if kind == 'reminder' else 'body',
+                      '正文': 'instruction' if kind == 'reminder' else 'body', '指令': 'instruction'}
             if matches and any(changes.get(fields[field]) != value[1:-1] for field, value in QUOTED_EDIT_VALUE.findall(job['input'])):
                 raise ValueError('请逐字使用本轮中引号内的新值，并填入对应字段。')
             result = self.prepare_edit(job, kind, matches, changes)
@@ -1391,6 +1402,25 @@ class Agent:
         previous_action = self.g.db.one('SELECT title,status FROM actions WHERE job_id=? AND kind=?', (job['id'], ITEM_EDIT))
         if previous_action:
             return '这项修改已有审批记录，请查看本轮下方的审批卡。'
+        intent = unquoted(job['input'])
+        if job['kind'] == 'chat' and EXPORT_CONFIRMATION.fullmatch(intent.strip()):
+            _, prior = self.previous_chat_turn(job)
+            if prior and self.g.db.one("SELECT id FROM actions WHERE job_id=? AND kind=? AND target LIKE 'batch:%'",
+                                       (prior['job_id'], ITEM_EDIT)):
+                return '请在批量审批卡或审核请求中查看状态并作决定。文字确认不会重复执行。'
+        allow_write = not (DEFERRED.search(intent.replace('分别', '')) or EXPLICIT_WEB_SEARCH.match(intent)
+                           or re.search(r'[?？]|先别|举例|模拟', intent))
+        if not EXPLICIT_WEB_SEARCH.match(intent) and not pending_edit:
+            try:
+                inventory = await inventory_reply(self, job, config, intent, allow_write)
+            except (ValueError, OverflowError) as error:
+                return f'整批未执行。{error}'
+            if inventory is not None:
+                return inventory
+        if allow_write:
+            batch = await batch_reply(self, job, config, intent, pending_edit)
+            if batch is not None:
+                return batch
         if pending_edit:
             selection = re.fullmatch(r'第?([0-9一二三四五六七八九十两]+)(?:条|项|个)?[。！! ]*', job['input'])
             if selection and 1 <= (index := number(selection[1])) <= len(pending_edit['candidates']):

@@ -119,21 +119,45 @@ class Decision(ModalScreen[bool]):
         self.dismiss(event.button.id == "confirm")
 
 
+def edit_details(edit):
+    labels = {"title": "标题", "body": "内容", "instruction": "提醒内容", "state": "状态",
+              "next_step": "下一步", "next_due": "下次提醒", "enabled": "是否启用",
+              "interval_seconds": "间隔（秒）", "calendar_timezone": "重复时区"}
+    lines = []
+    for field in {**edit["before"], **edit["changes"]}:
+        lines.append(labels.get(field, field))
+        for key, label in (("before", "原值"), ("changes", "新值")):
+            if field not in edit[key]:
+                continue
+            value = edit[key][field]
+            if field == "next_due":
+                value = timestamp(value, edit["timezone"])
+            elif field == "enabled":
+                value = "启用" if value else "停用"
+            lines.append(f"  {label}  {value if value is not None else '空'}")
+    if edit.get("linked_reminders"):
+        lines.append("同时结束关联提醒  " + "、".join(row["title"] for row in edit["linked_reminders"]))
+    return "\n".join(lines)
+
+
 def action_details(row):
     body = row.get("body", "")
     if row["kind"] == "item_edit":
         edit = json.loads(body)
-        labels = {"title": "标题", "body": "内容", "instruction": "提醒内容", "state": "状态",
-                  "next_step": "下一步", "next_due": "下次提醒"}
-        lines = []
-        for field, after in edit["changes"].items():
-            before = edit["before"].get(field)
-            if field == "next_due":
-                before, after = timestamp(before, edit["timezone"]), timestamp(after, edit["timezone"])
-            lines.append(f"{labels.get(field, field)}\n  原值  {before if before is not None else '空'}\n  新值  {after}")
-        if edit.get("linked_reminders"):
-            lines.append("同时结束关联提醒  " + "、".join(r["title"] for r in edit["linked_reminders"]))
-        body = "\n\n".join(lines)
+        if edit['object_kind'] == 'batch':
+            body = "整批批准或拒绝，任一项失效则整批不执行。"
+            if edit['operation'] == 'hide':
+                body += '只移出已结束的提醒，保留历史。'
+            if edit['operation'] == 'merge':
+                body += '每组仅保留标注的记录。其余记录：'
+            if edit['operation'] in {'delete', 'merge'}:
+                body += {'memory': '永久删除记忆。', 'goal': '取消目标并结束关联提醒。',
+                         'reminder': '取消并移出提醒列表，保留历史。'}[edit['kind']]
+            for index, entry in enumerate(edit['items'], 1):
+                label = f"第 {entry['group']} 组 · {'保留' if entry['keep'] else '移除'}：" if 'group' in entry else f'{index}. '
+                body += f"\n\n{label}{entry['title']}  {entry.get('target', '')}\n{edit_details(entry)}"
+        else:
+            body = edit_details(edit)
     prefix = "写入 Navi 成果目录" if row["kind"] == "export" else "执行目标"
     return text(f"{row['title']}\n版本 {row['version']}  ·  {status(row['status'])}\n{prefix}  {row['target']}"
                 f"\n{row.get('source_title') or '无关联对话'}\n\n{body}\n\n{row.get('delivery_error') or row.get('basis') or ''}")

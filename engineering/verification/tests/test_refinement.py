@@ -41,7 +41,7 @@ def test_legacy_migration_preserves_history_and_adds_one_protected_main(tmp_path
     assert first.require("sessions", "old")["kind"] == "secondary"
     assert first.messages("old")[0]["content"] == "正文"
     assert first.require("sessions", "old")["summary"] == "旧摘要"
-    assert first.db.one("PRAGMA user_version")["user_version"] == 6
+    assert first.db.one("PRAGMA user_version")["user_version"] == 7
     with sqlite3.connect(tmp_path / "navi.before-refinement.sqlite3") as backup:
         assert backup.execute("SELECT title FROM sessions WHERE id='old'").fetchone()[0] == "旧话题"
         assert backup.execute("PRAGMA user_version").fetchone()[0] == 0

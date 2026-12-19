@@ -80,6 +80,7 @@ class Database:
         self.migrate(4, {"sessions": {"goal_setup_json": "TEXT NOT NULL DEFAULT '{}'"}, "messages": {"interaction_json": "TEXT NOT NULL DEFAULT '{}'"}})
         self.migrated_v5 = self.migrate(5, {'jobs': {'error_code': "TEXT NOT NULL DEFAULT ''", 'recovery_count': 'INTEGER NOT NULL DEFAULT 0'}}, self.migrate_v5_data)
         self.migrate(6, {}, self.migrate_v6_data)
+        self.migrate(7, {}, self.migrate_v7_data)
 
     def migrate(self, version, migrations, update_data=None):
         with closing(self.connect()) as conn:
@@ -126,6 +127,16 @@ class Database:
             return
         conn.execute("UPDATE settings SET value=? WHERE key='daily_requests' AND json_extract(value,'$')=0", (packed(100),))
         conn.execute("UPDATE settings SET value=? WHERE key='daily_tokens' AND json_extract(value,'$')=0", (packed(100000),))
+
+    def migrate_v7_data(self, conn):
+        row = conn.execute("SELECT data FROM audit WHERE kind='migration.v5' ORDER BY id DESC LIMIT 1").fetchone()
+        if not row or json.loads(row["data"]).get("previous_daily_limits"):
+            return
+        # Only retire the old default pair. A custom cap or explicit zero keeps both settings.
+        limits = {r['key']: json.loads(r['value']) for r in conn.execute(
+            "SELECT key,value FROM settings WHERE key IN ('daily_requests','daily_tokens')")}
+        if limits == {'daily_requests': 100, 'daily_tokens': 100000}:
+            conn.execute("DELETE FROM settings WHERE key IN ('daily_requests','daily_tokens')")
 
     def connect(self):
         conn = sqlite3.connect(self.path, timeout=10)

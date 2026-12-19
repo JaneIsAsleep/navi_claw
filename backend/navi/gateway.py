@@ -23,7 +23,8 @@ from .campus_summary import (
     parse_model_summary,
 )
 from .feeds import PublicFeeds
-from .item_edits import ITEM_EDIT, apply_item_edit, prepare_item_edit
+from .item_edits import ITEM_EDIT, KIND_LABELS, PAGE_SIZE, apply_item_edit, prepare_item_edit
+from .batch import prepare_batch, apply_batch
 from .model import AgentError, DeepSeek
 from .reminder_time import calendar_occurrences, finite_number, has_time_reply, local_timestamp, timezone_for
 from .skills import BriefingSkills
@@ -707,17 +708,17 @@ class Gateway:
             self.db.event("record.saved", {"record_id": identity, "kind": kind, "state": payload.get("state"), "next_step": payload.get("next_step")}, job_id=job_id, now=now, conn=conn)
             return {**self.require("records", identity, conn=conn), "payload": payload}
 
-    def delete_record(self, identity):
-        row = self.require("records", identity)
+    def delete_record(self, identity, *, conn=None):
+        row = self.require("records", identity, conn=conn)
         if row["kind"] == "goal":
-            return self.goal_state(identity, "cancel")
-        with self.db.transaction() as conn:
+            return self.goal_state(identity, "cancel", conn=conn)
+        with self.db.transaction(conn) as conn:
             conn.execute("DELETE FROM records WHERE id=?", (identity,))
             if row["kind"] == "memory":
                 conn.execute("UPDATE sessions SET summary='',summary_through=NULL")
-        self.db.event("record.deleted", {"record_id": identity, "kind": row["kind"]}, now=self.clock())
+            self.db.event("record.deleted", {"record_id": identity, "kind": row["kind"]}, now=self.clock(), conn=conn)
 
-    def schedule(self, values):
+    def schedule(self, values, *, conn=None):
         title, instruction = values.get("title", ""), values.get("instruction", "")
         kind = values.get("kind", "recurring")
         interval = values.get("interval_seconds", 3600)
@@ -737,13 +738,13 @@ class Gateway:
             timezone_for(calendar_timezone)
         session_id = values.get("session_id") or self.main_session()["id"]
         if values.get("goal_id"):
-            goal = self.require("records", values["goal_id"])
+            goal = self.require("records", values["goal_id"], conn=conn)
             if goal["kind"] != "goal":
                 raise ValueError("关联目标无效")
             if json.loads(goal["payload"]).get("state", "active") not in {"active", "paused"}:
                 raise APIError("该目标已结束，不能添加关联提醒")
         identity, task_id, now = uid(), uid(), self.clock()
-        with self.db.transaction() as conn:
+        with self.db.transaction(conn) as conn:
             if kind == "campus" and conn.execute("SELECT s.id FROM schedules s JOIN tasks t ON t.id=s.task_id WHERE s.kind='campus' AND t.state IN ('active','paused')").fetchone():
                 raise ValueError("已有校园自动检查，请编辑现有任务")
             if kind == "tis" and conn.execute("SELECT s.id FROM schedules s JOIN tasks t ON t.id=s.task_id WHERE s.kind='tis' AND t.state IN ('active','paused')").fetchone():
@@ -759,8 +760,8 @@ class Gateway:
                 raise ValueError("提醒归属对话不可用，请先解封")
             conn.execute("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?,?)", (task_id, title, instruction, kind, "active", session_id, values.get("goal_id"), now, now))
             conn.execute("INSERT INTO schedules(id,task_id,kind,interval_seconds,next_due,created,updated,calendar_timezone) VALUES(?,?,?,?,?,?,?,?)", (identity, task_id, kind, interval if kind != "once" else None, due, now, now, calendar_timezone))
-        self.db.event("schedule.created", {"schedule_id": identity, "task_id": task_id, "kind": kind}, now=now)
-        return self.require("schedules", identity)
+            self.db.event("schedule.created", {"schedule_id": identity, "task_id": task_id, "kind": kind}, now=now, conn=conn)
+            return self.require("schedules", identity, conn=conn)
 
     def schedule_due(self, values, default):
         if "local_due" in values:
@@ -1148,10 +1149,48 @@ class Gateway:
             title, body = prepare_item_edit(self, kind, target, edits,
                                             job['created'] if anchor is None else anchor,
                                             json.loads(job['config'])['timezone'], conn)
-            title = ('修改目标「' if kind == 'goal' else '修改提醒「') + title + '」'
+            title = f'修改{KIND_LABELS[kind]}「{title}」'
             return self.propose(job['id'], ITEM_EDIT, title, target, body, conn=conn)
 
-    def propose(self, job_id, kind, title, target, body, *, conn=None, auto_approve=True):
+    def propose_batch(self, job_id, kind, operation, items):
+        return self.propose_batches(job_id, [(kind, operation, items)])[0]
+
+    def propose_batches(self, job_id, requests):
+        with self.db.transaction() as conn:
+            job = self.require('jobs', job_id, conn=conn)
+            if job['status'] not in {'pending', 'running'} or not job['session_id']:
+                raise ValueError('批量请求已失效。')
+            if conn.execute("SELECT 1 FROM actions WHERE job_id=? AND kind=?", (job_id, ITEM_EDIT)).fetchone():
+                raise ValueError('本轮已经提交审批。')
+            actions, seen = [], set()
+            for kind, operation, items in requests:
+                if not items:
+                    raise ValueError('没有可处理的项目。')
+                for start in range(0, len(items), PAGE_SIZE):
+                    title, plan = prepare_batch(self, conn, job, kind, operation, items[start:start + PAGE_SIZE])
+                    for entry in plan['items']:
+                        key = (kind, entry.get('target') or packed(entry['changes']))
+                        if key in seen:
+                            raise ValueError('批次间存在重复项目。')
+                        seen.add(key)
+                    if len(items) > PAGE_SIZE:
+                        title += f'（第 {start // PAGE_SIZE + 1} 批）'
+                    action = self.propose(job_id, ITEM_EDIT, title, 'batch:' + job_id, packed(plan), conn=conn,
+                                          batch_part=bool(actions))
+                    actions.append(action)
+            if not actions:
+                raise ValueError('没有可处理的项目。')
+            tool_id = uid()
+            result = {'status': 'pending_approval', 'id': actions[0]['id'], 'count': len(seen),
+                      'action_ids': [action['id'] for action in actions]}
+            conn.execute('INSERT INTO tool_calls VALUES(?,?,?,?,?,?)',
+                         (tool_id, job_id, 'propose_batch', packed([{'kind': kind, 'operation': operation}
+                          for kind, operation, items in requests]), packed(result), self.clock()))
+            self.db.event('tool.completed', {'tool_call_id': tool_id, 'name': 'propose_batch'},
+                          job_id, self.clock(), conn=conn)
+            return actions
+
+    def propose(self, job_id, kind, title, target, body, *, conn=None, auto_approve=True, batch_part=False):
         if kind not in {"notification", "export"} and not (kind == ITEM_EDIT and conn is not None):
             raise ValueError("不支持的审批动作")
         if not all(isinstance(value, str) and value.strip() for value in (title, target, body)) or len(body) > 100000:
@@ -1174,7 +1213,7 @@ class Gateway:
             previous = write.execute("SELECT a.* FROM actions a WHERE a.job_id=? AND (a.content_hash=? OR (a.version=1 AND a.content_hash=?) OR EXISTS(SELECT 1 FROM action_versions v WHERE v.action_id=a.id AND (json_extract(v.payload,'$.content_hash')=? OR (v.version=1 AND json_extract(v.payload,'$.content_hash')=?))))", (job_id, digest, legacy_digest, digest, legacy_digest)).fetchone()
             if previous:
                 return dict(previous)
-            if kind == ITEM_EDIT and write.execute("SELECT 1 FROM actions WHERE job_id=? AND kind=?", (job_id, kind)).fetchone():
+            if kind == ITEM_EDIT and not batch_part and write.execute("SELECT 1 FROM actions WHERE job_id=? AND kind=?", (job_id, kind)).fetchone():
                 raise ValueError('本轮已经有一项修改提案，请在对话中单独发起下一项。')
             write.execute("INSERT INTO actions(id,job_id,kind,title,target,body,status,content_hash,basis,created,updated,source_session_id) VALUES(?,?,?,?,?,?,'pending',?,'',?,?,?)", (identity, job_id, kind, title, target, body, digest, now, now, job["session_id"]))
             self.db.event("action.proposed", {"action_id": identity, "content_hash": digest, "kind": kind}, job_id, now, conn=write)
@@ -1252,7 +1291,10 @@ class Gateway:
                         if payload['kind'] != ITEM_EDIT or approval['actor'] != 'local-user' or digest != action['content_hash']:
                             raise ValueError('批准记录与修改内容不一致。')
                         target = payload['target']
-                        apply_item_edit(self, conn, target, payload['body'], stop_ids)
+                        if target == 'batch:' + payload['job_id']:
+                            apply_batch(self, conn, payload, stop_ids)
+                        else:
+                            apply_item_edit(self, conn, target, payload['body'], stop_ids)
                     elif payload["kind"] == "notification":
                         conn.execute("INSERT INTO notifications(id,outbox_id,title,body,unread,created) VALUES(?,?,?,?,1,?)", (uid(), row["id"], payload["title"], payload["body"], now))
                         origin_id = action["source_session_id"]
