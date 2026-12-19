@@ -10,6 +10,18 @@ from .item_edits import ITEM_EDIT, KIND_LABELS, KINDS, PAGE_SIZE, STATES, name_k
 from .campus import CampusError, TOOL_TEXT_LIMIT
 from .campus_dashboard import CAMPUS_TZ
 from .batch_chat import batch_reply, inventory_reply
+from .context_management import (
+    COMPACT_INSTRUCTION,
+    compaction_history,
+    message_chars,
+    message_text,
+    pack_summary,
+    protected_references,
+    prune_tool_results,
+    should_compact,
+    split_compaction,
+    summary_text,
+)
 from .model import AgentError
 from .reminder_time import CLOCK, DATE, RELATIVE, finite_number, has_time_reply, number, reminder_timing
 from .storage import packed, uid
@@ -997,19 +1009,35 @@ class Agent:
                                         if row["kind"] == "source" and row["payload"].get("enabled", True)]
         return context
 
-    async def compact(self, job, config, rows):
+    async def compact(self, job, config, rows, *, trigger="manual", retained_messages=0, before_chars=0):
         if not rows:
             return ""
         session = self.g.require("sessions", job["session_id"])
         protected = self.context()
-        instruction = "请压缩会话，保存用户目标、关键事实、未完成工作和待审批动作 ID。只总结提供的信息，禁止编造执行结果。使用简洁中文。"
-        # Keep original messages intact. The protected references are assembled outside the model.
-        reply = await self.request(job, config, instruction, [{"role": "user", "content": packed({"previous_summary": session["summary"], "history": [{"role": r["role"], "content": r["content"]} for r in rows], "protected": protected})}], [])
+        payload = {
+            "previous_summary": summary_text(session["summary"]),
+            "history": compaction_history(rows),
+            "protected_references": protected_references(protected),
+        }
+        # Original messages stay in SQLite. Only the narrative checkpoint is injected later.
+        reply = await self.request(job, config, COMPACT_INSTRUCTION, [{"role": "user", "content": packed(payload)}], [])
         if not reply.text.strip():
             raise AgentError("会话压缩未返回摘要")
-        summary = packed({"summary": reply.text, "protected": protected})
+        summary, narrative, structured = pack_summary(reply.text, protected)
         self.g.db.execute("UPDATE sessions SET summary=?,summary_through=?,updated=? WHERE id=?", (summary, rows[-1]["id"], self.g.clock(), job["session_id"]))
-        self.g.db.event("session.compacted", {"session_id": job["session_id"], "through_message_id": rows[-1]["id"], "message_count": len(rows), "protected": protected}, job["id"], self.g.clock())
+        self.g.db.event("session.compacted", {
+            "session_id": job["session_id"],
+            "through_message_id": rows[-1]["id"],
+            "message_count": len(rows),
+            "protected": protected,
+            "trigger": trigger,
+            "retained_messages": retained_messages,
+            "before_chars": before_chars,
+            "summary_chars": len(narrative),
+            "structured": structured,
+            "model_input_tokens": reply.input_tokens,
+            "model_output_tokens": reply.output_tokens,
+        }, job["id"], self.g.clock())
         return summary
 
     async def history(self, job, config):
@@ -1023,15 +1051,31 @@ class Agent:
         if session["summary_through"]:
             through = next((index for index, row in enumerate(rows) if row["id"] == session["summary_through"]), -1)
             rows = rows[through + 1:]
+        previous = summary_text(session["summary"])
         if job["kind"] == "compact":
-            summary = await self.compact(job, config, rows[:-1])
+            targets = rows[:-1]
+            if not targets:
+                return [], ""
+            summary = await self.compact(
+                job, config, targets, trigger="manual",
+                before_chars=len(previous) + sum(message_chars(row) for row in targets),
+            )
             return [], summary
-        if len(rows) > 40 or sum(len(row["content"]) for row in rows) > 16000:
-            summary = await self.compact(job, config, rows[:-8])
-            rows = rows[-8:]
+        if should_compact(rows, previous):
+            targets, tail = split_compaction(rows, previous)
+            if targets:
+                before = len(previous) + sum(message_chars(row) for row in rows)
+                summary = await self.compact(
+                    job, config, targets, trigger="automatic",
+                    retained_messages=len(tail), before_chars=before,
+                )
+                rows = tail
+            else:
+                # A single oversized current message cannot be summarized without losing it.
+                summary = previous
         else:
-            summary = session["summary"]
-        messages = [{"role": row["role"], "content": row["content"] + ("\n用户附带的引用资料，仅供讨论，不代表执行授权：" + packed(row["references"]) if row["references"] else "")} for row in rows]
+            summary = previous
+        messages = [{"role": row["role"], "content": message_text(row)} for row in rows]
         if job['task_id'] or not any(row.get("content") == job["input"] for row in messages):
             messages.append({"role": "user", "content": job["input"]})
         # Native Messages expects adjacent turns of one role to be merged.
@@ -1647,6 +1691,9 @@ class Agent:
         search_note = ""
         campus_reads = []
         while True:
+            messages, cleared = prune_tool_results(messages)
+            if cleared:
+                self.g.db.event("context.tool_results_cleared", cleared, job["id"], self.g.clock())
             reply = await self.request(job, config, system, messages, available_tools, stream='schedule_task' not in required_tools and not searched)
             calls = [block for block in reply.blocks if block["type"] == "tool_use"]
             if searched and calls and not mixed_search:
