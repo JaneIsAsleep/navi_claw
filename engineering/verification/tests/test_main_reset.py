@@ -8,6 +8,7 @@ from test_gateway import Clock, Model, ROOT
 async def test_main_reset_clears_context_and_preserves_reminders(tmp_path):
     clock = Clock()
     gateway = Gateway(ROOT, tmp_path, Model(), clock)
+    gateway.settings.update({"notification_policy": "daily"})
     main_id = gateway.main_session()["id"]
     side_id = gateway.session("副对话")["id"]
     side_job = gateway.chat("保留的副对话消息", side_id)

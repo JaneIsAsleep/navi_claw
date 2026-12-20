@@ -15,7 +15,7 @@ DEFAULTS = {
     "protocol": "messages",
     "endpoint_id": "",
     "workflow": "priority_briefing",
-    "notification_policy": "daily",
+    "notification_policy": "strict",
     "timezone": "Asia/Taipei",
     "request_timeout": 60,
     "job_timeout": 180,

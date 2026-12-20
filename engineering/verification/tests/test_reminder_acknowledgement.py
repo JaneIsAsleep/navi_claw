@@ -9,6 +9,7 @@ from test_gateway import Clock, Model, ROOT
 async def test_acknowledging_one_reminder_hides_it_but_keeps_history(tmp_path):
     clock = Clock()
     gateway = Gateway(ROOT, tmp_path, Model(), clock)
+    gateway.settings.update({"notification_policy": "daily"})
     session_id = gateway.main_session()["id"]
     job = gateway.chat("保留普通消息", session_id)
     gateway.propose(job["id"], "notification", "第一条提醒", "inbox", "核对确认收起")
@@ -48,6 +49,7 @@ async def test_acknowledging_one_reminder_hides_it_but_keeps_history(tmp_path):
 async def test_dismiss_old_delivery_card_after_main_reset(tmp_path, legacy_without_notification):
     clock = Clock()
     gateway = Gateway(ROOT, tmp_path, Model(), clock)
+    gateway.settings.update({"notification_policy": "daily"})
     main_id = gateway.main_session()["id"]
     job = gateway.chat("测试旧卡片", main_id)
     old = gateway.propose(job["id"], "notification", "旧提醒", "inbox", "已经投递")

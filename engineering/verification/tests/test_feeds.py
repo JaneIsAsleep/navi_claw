@@ -20,6 +20,7 @@ class Model:
 
 async def test_actual_reader_preserves_source_times_and_heartbeat_silence(tmp_path, monkeypatch):
     g = Gateway(ROOT, tmp_path, Model(), lambda: 1790850000)
+    g.settings.update({"notification_policy": "daily"})
     g.feeds.follow("python")
     original = httpx.AsyncClient
     def handle(request):

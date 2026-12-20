@@ -108,6 +108,7 @@ async def test_strict_heartbeat_approval_denial_and_unchanged_silence(g):
 
 
 async def test_daily_policy_auto_sends_only_internal_notifications(g):
+    g.settings.update({"notification_policy": "daily"})
     sample(g); create_due(g); g.tick(); await g.run_one(); g.deliver()
     assert len(g.snapshot()["notifications"]) == 1
     job = g.snapshot()["jobs"][0]
@@ -123,6 +124,7 @@ def test_default_budget_and_corrupt_credentials_are_safe(g):
     settings = defaults.current()
     assert settings["daily_requests"] == 1000
     assert settings["daily_tokens"] == 10000000
+    assert settings["notification_policy"] == "strict"
     defaults.key_path.write_bytes(b'{"broken":')
     assert defaults.credentials() == {}
     assert not defaults.public()["api_key_configured"]
@@ -531,6 +533,7 @@ async def test_reminder_retries_same_occurrence_after_sleep_crosses_deadline(g):
             return Reply([{'type': 'text', 'text': '今天想聊什么？'}])
 
     g.model = SleepyModel()
+    g.settings.update({'notification_policy': 'daily'})
     task = g.schedule({'title': '早间聊天', 'instruction': '找我聊天', 'kind': 'recurring',
                        'interval_seconds': 86400, 'next_due': g.clock()})
     g.tick()
@@ -571,6 +574,7 @@ async def test_reminder_still_notifies_when_generation_fails(g, policy):
 
 @pytest.mark.parametrize('existing', ['undelivered', 'already_delivered', 'paused', 'exhausted'])
 async def test_restart_recovers_only_outstanding_interrupted_reminder(g, existing):
+    g.settings.update({'notification_policy': 'daily'})
     task = g.schedule({'title': '晨间聊天', 'instruction': '聊几句', 'kind': 'recurring',
                        'interval_seconds': 86400, 'next_due': g.clock()})
     g.tick()
