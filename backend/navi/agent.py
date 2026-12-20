@@ -12,8 +12,10 @@ from .campus_dashboard import CAMPUS_TZ
 from .batch_chat import batch_reply, inventory_reply
 from .context_management import (
     COMPACT_INSTRUCTION,
+    chat_context,
+    compact_payload,
     compaction_history,
-    message_chars,
+    history_chars,
     message_text,
     pack_summary,
     protected_references,
@@ -1014,16 +1016,25 @@ class Agent:
             return ""
         session = self.g.require("sessions", job["session_id"])
         protected = self.context()
-        payload = {
-            "previous_summary": summary_text(session["summary"]),
-            "history": compaction_history(rows),
-            "protected_references": protected_references(protected),
-        }
-        # Original messages stay in SQLite. Only the narrative checkpoint is injected later.
-        reply = await self.request(job, config, COMPACT_INSTRUCTION, [{"role": "user", "content": packed(payload)}], [])
-        if not reply.text.strip():
-            raise AgentError("会话压缩未返回摘要")
-        summary, narrative, structured = pack_summary(reply.text, protected)
+        references = protected_references(protected)
+        history = compaction_history(rows)
+        narrative = summary_text(session["summary"])
+        input_tokens = output_tokens = batches = 0
+        while history:
+            try:
+                content, count = compact_payload(narrative, history, references)
+            except ValueError as error:
+                raise AgentError(str(error)) from error
+            reply = await self.request(job, config, COMPACT_INSTRUCTION,
+                                       [{"role": "user", "content": content}], [], stream=False)
+            try:
+                summary, narrative, structured = pack_summary(reply.text, protected)
+            except ValueError as error:
+                raise AgentError(str(error)) from error
+            input_tokens += reply.input_tokens
+            output_tokens += reply.output_tokens
+            batches += 1
+            del history[:count]
         self.g.db.execute("UPDATE sessions SET summary=?,summary_through=?,updated=? WHERE id=?", (summary, rows[-1]["id"], self.g.clock(), job["session_id"]))
         self.g.db.event("session.compacted", {
             "session_id": job["session_id"],
@@ -1035,10 +1046,11 @@ class Agent:
             "before_chars": before_chars,
             "summary_chars": len(narrative),
             "structured": structured,
-            "model_input_tokens": reply.input_tokens,
-            "model_output_tokens": reply.output_tokens,
+            "batches": batches,
+            "model_input_tokens": input_tokens,
+            "model_output_tokens": output_tokens,
         }, job["id"], self.g.clock())
-        return summary
+        return narrative
 
     async def history(self, job, config):
         if not job["session_id"]:
@@ -1058,13 +1070,13 @@ class Agent:
                 return [], ""
             summary = await self.compact(
                 job, config, targets, trigger="manual",
-                before_chars=len(previous) + sum(message_chars(row) for row in targets),
+                before_chars=history_chars(targets, previous),
             )
             return [], summary
         if should_compact(rows, previous):
             targets, tail = split_compaction(rows, previous)
             if targets:
-                before = len(previous) + sum(message_chars(row) for row in rows)
+                before = history_chars(rows, previous)
                 summary = await self.compact(
                     job, config, targets, trigger="automatic",
                     retained_messages=len(tail), before_chars=before,
@@ -1076,7 +1088,7 @@ class Agent:
         else:
             summary = previous
         messages = [{"role": row["role"], "content": message_text(row)} for row in rows]
-        if job['task_id'] or not any(row.get("content") == job["input"] for row in messages):
+        if job['task_id'] or not any(row.get("job_id") == job["id"] and row["role"] == "user" for row in rows):
             messages.append({"role": "user", "content": job["input"]})
         # Native Messages expects adjacent turns of one role to be merged.
         merged = []
@@ -1515,6 +1527,7 @@ class Agent:
                 context['requested_goal'] = {key: candidates[0][key] for key in ('id', 'title')}
         campus = self.g.campus.status()
         pending_campus = self.pending_campus_reminder(job)
+        prompt_context = chat_context(context, job["input"]) if job["kind"] == "chat" else context
         system = (
             "你是 Navi，本机个人 AI 助理。使用简洁、清楚的中文。保持辩证，明确来源、时间和不确定性。"
             "禁止编造联网检查、执行结果、任务或成果。不要使用破折号或对立式修辞。"
@@ -1534,7 +1547,7 @@ class Agent:
             "保留用户未指定修改的字段，禁止因为新标题含时间或‘完成’而修改状态。闲聊、讨论和条件假设不提交审批。"
             "工具返回官方 RSS 时，可以说明已读取该订阅；只读取 RSS 摘要时，说明尚未阅读全文，保持来源链接。"
             f"\n当前时间：{datetime.fromtimestamp(self.g.clock(), ZoneInfo(config['timezone'])).isoformat()}；Unix 秒：{self.g.clock()}。"
-            f"\n当前有效状态：{packed(context)}。只将有效 memories 作为个人记忆使用。"
+            f"\n当前有效状态：{packed(prompt_context)}。只将有效 memories 作为个人记忆使用。"
             f"\n会话摘要：{summary}\n本作业已加载 Skill：\n{config['skill_instructions']}"
             f"\n关注说明（只影响以后生成）：{config.get('feed_brief', '')}"
             f"\n校园平台：{'已登录。Blackboard 公告、作业截止使用 get_campus_dashboard；TIS 课表、教务考试安排、已选课程使用 query_tis；明确询问成绩时才读取 grades。历史学期先用 list_tis_semesters，勿把 Blackboard 作业日历当作完整教务考试表。仅在用户明确启用后设置相应平台的变更提醒' if campus['logged_in'] else '未登录，用户需要先在校园页使用 CAS 登录'}。"

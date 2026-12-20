@@ -4,6 +4,11 @@ from pathlib import Path
 import pytest
 
 from navi.context_management import (
+    CHECKPOINT_FIELDS,
+    COMPACT_INPUT_LIMIT,
+    STATE_SECTION_LIMIT,
+    chat_context,
+    compaction_history,
     parse_checkpoint,
     prune_tool_results,
     summary_text,
@@ -234,6 +239,8 @@ async def test_oversized_old_tool_results_are_cleared_but_kept_in_local_audit(tm
     assert omitted["omitted"]
     assert omitted["tool"] == "find_edit_targets"
     assert omitted["original_characters"] == len(full)
+    assert omitted["items"][0]["id"] == first_result["candidates"][0]["id"]
+    assert omitted["items"][0]["title"] == first_result["candidates"][0]["title"]
     assert len(old["content"]) < 1200
     assert "标记" not in old["content"]
     assert third_request[4]["content"][0]["content"] == full
@@ -261,3 +268,102 @@ def test_tool_result_pruning_keeps_latest_round_and_small_receipts():
     assert placeholder["omitted"]
     assert placeholder["tool"] == "find_edit_targets"
     assert output[5]["content"][0]["content"] == "y" * 3000
+
+
+def test_short_references_use_actual_lengths():
+    refs = [{"body": str(index) * 10} for index in range(5)]
+    projected = compaction_history([{"role": "user", "content": "资料", "references": refs}])
+    assert [item["body"] for item in projected[0]["references"]] == [item["body"] for item in refs]
+
+
+def test_large_chat_context_prioritizes_requested_goal_without_changing_local_records():
+    goals = [{"id": f"goal-{index}", "title": f"项目{index}号", "body": "甲" * 1000} for index in range(100)]
+    context = {"goals": goals, "pending_tasks": [], "memories": [], "pending_actions": [{"id": "approval"}]}
+    projected = chat_context(context, "项目99号进度如何")
+    assert projected["goals"][0] == goals[-1]
+    assert len(packed(projected["goals"])) <= STATE_SECTION_LIMIT
+    assert projected["partial_totals"] == {"goals": 100}
+    assert projected["pending_actions"] == context["pending_actions"]
+    assert len(context["goals"]) == 100
+
+
+def test_pruning_preserves_large_writes_unknown_tools_and_errors():
+    for name in ("schedule_campus_deadlines", "remember", "future_tool", "query_tis"):
+        messages = [
+            {"role": "assistant", "content": [{"type": "tool_use", "name": name, "id": "old"}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "old",
+                                          "is_error": name == "query_tis", "content": "x" * 3000}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "new", "content": "ok"}]},
+        ]
+        assert prune_tool_results(messages) == (messages, {})
+
+
+def insert_history(g, session_id, sizes):
+    for index, size in enumerate(sizes):
+        g.db.execute("INSERT INTO messages(id,session_id,role,content,job_id,created) VALUES(?,?,?,?,?,?)",
+                     (uid(), session_id, ("user", "assistant")[index % 2], str(index) * size,
+                      None, g.clock.now - len(sizes) + index))
+
+
+async def test_automatic_summary_is_private_and_budgeted(g, model, monkeypatch):
+    session = g.session()
+    insert_history(g, session["id"], [9000, 15800])
+    g.record("memory", {"title": "偏好", "body": "MEMORY_SENTINEL", "enabled": True})
+    model.checkpoint = {"goal": ["CHECKPOINT_SENTINEL" + "甲" * 500]}
+    deltas = []
+    chat = model.chat
+
+    async def stream(**request):
+        reply = await chat(**request)
+        await request["on_delta"](reply.text)
+        return reply
+
+    async def observe(job_id, event, data):
+        if event == "delta":
+            deltas.append(data["text"])
+
+    monkeypatch.setattr(model, "chat", stream)
+    monkeypatch.setattr(g, "emit", observe)
+    g.chat("继续", session["id"], references=[{"body": "资料"}])
+    await g.run_one()
+    assert deltas == ["已收到。"]
+    request = model.calls[-1]
+    assert request["system"].count("MEMORY_SENTINEL") == 1
+    assert request["system"].count("CHECKPOINT_SENTINEL") == 1
+    assert '"protected"' not in request["system"]
+    assert request["messages"][-1]["content"].count("继续") == 1
+    summary = summary_text(g.require("sessions", session["id"])["summary"])
+    assert len(summary) + sum(len(item["content"]) for item in request["messages"]) <= 16000
+    g.chat("再继续", session["id"])
+    await g.run_one()
+    assert len(model.checkpoint_payloads) == 1
+
+
+@pytest.mark.parametrize("fail_last", [False, True])
+async def test_bounded_batches_only_commit_valid_summary(g, model, monkeypatch, fail_last):
+    session = g.session()
+    insert_history(g, session["id"], [20000] * 4)
+    g.db.execute("UPDATE sessions SET summary=? WHERE id=?", ("原有决定", session["id"]))
+    before = g.require("sessions", session["id"])
+    chat = model.chat
+
+    async def summarize(**request):
+        model.checkpoint = {key: [] for key in CHECKPOINT_FIELDS}
+        if not fail_last or not model.calls:
+            model.checkpoint["goal"] = ["继续任务"]
+        return await chat(**request)
+
+    monkeypatch.setattr(model, "chat", summarize)
+    job = g.chat("压缩当前会话", session["id"], "compact")
+    await g.run_one()
+    assert len(model.checkpoint_payloads) == 2
+    assert all(len(packed(payload)) <= COMPACT_INPUT_LIMIT for payload in model.checkpoint_payloads)
+    assert "继续任务" in model.checkpoint_payloads[1]["previous_summary"]
+    saved = g.require("sessions", session["id"])
+    if fail_last:
+        assert g.require("jobs", job["id"])["status"] == "failed"
+        assert saved["summary"] == before["summary"]
+        assert saved["summary_through"] == before["summary_through"]
+    else:
+        assert g.require("jobs", job["id"])["status"] == "succeeded"
+        assert saved["summary_through"] == g.messages(session["id"])[3]["id"]
