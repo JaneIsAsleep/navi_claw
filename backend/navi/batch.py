@@ -24,6 +24,10 @@ def prepare_merge(gateway, conn, job, kind, groups):
     entries, seen = [], set()
     timezone = json.loads(job['config'])['timezone']
     for index, group in enumerate(groups, 1):
+        rewrite = {}
+        if isinstance(group, dict):
+            rewrite = group['changes']
+            group = group['ids']
         if len(group) < 2 or len(set(group)) != len(group) or seen.intersection(group):
             raise ValueError('合并需要不同的记录，每项只能参加一组。')
         seen.update(group)
@@ -41,8 +45,14 @@ def prepare_merge(gateway, conn, job, kind, groups):
                 if content and content not in parts:
                     parts.append(content)
             merged[field] = '\n'.join(parts)
+        if rewrite:
+            if set(rewrite) - {'title', *fields} or any(not isinstance(value, str) or not value.strip() for value in rewrite.values()):
+                raise ValueError('合并只能整理非空标题和文字内容。')
+            merged.update(rewrite)
         for position, (row, current) in enumerate(records):
             before = {field: current.get(field, '') for field in fields}
+            if 'title' in rewrite:
+                before['title'] = current['title']
             if kind == 'reminder':
                 before.update(next_due=current['next_due'], interval_seconds=current['interval_seconds'])
             if kind == 'memory':

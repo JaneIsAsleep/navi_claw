@@ -9,7 +9,8 @@ from urllib.parse import urlsplit
 from .item_edits import ITEM_EDIT, KIND_LABELS, KINDS, PAGE_SIZE, STATES, name_key, search_edit_targets, validate_changes
 from .campus import CampusError, TOOL_TEXT_LIMIT
 from .campus_dashboard import CAMPUS_TZ
-from .batch_chat import batch_reply, inventory_reply
+from .batch_chat import batch_reply, group_scope, inventory_reply
+from .record_planner import INSTRUCTION, STEP, RecordPlanner, array_rule
 from .context_management import (
     COMPACT_INSTRUCTION,
     chat_context,
@@ -70,7 +71,12 @@ def campus_source_note(reads):
 
 def validate_tool_value(value, rule):
     kind = rule['type']
-    if kind == 'string':
+    if kind == 'object':
+        valid = isinstance(value, dict) and not (set(value) - set(rule['properties']) or set(rule['required']) - set(value))
+        if valid:
+            for key, item in value.items():
+                validate_tool_value(item, rule['properties'][key])
+    elif kind == 'string':
         valid = isinstance(value, str) and len(value) <= rule.get('maxLength', 20000)
         if valid and 'pattern' in rule:
             valid = bool(re.fullmatch(rule['pattern'], value))
@@ -96,7 +102,15 @@ TEXT = {"type": "string"}
 ITEM_KIND = {"type": "string", "enum": list(KINDS)}
 OBJECT_ID = {"type": "string", "pattern": "^[0-9a-f]{32}$"}
 EDIT_TOOLS = {'find_edit_targets', 'propose_item_edit', 'choose_edit_target', 'update_goal', 'cancel_goal', 'cancel_tracking'}
+EDIT_TOOLS.update({'read_records', 'propose_batch'})
 TOOLS = [
+    tool("read_records", "每页40条。按 next_offset 翻页；ended 仅用于已结束提醒。用户明确管理停用记忆时用 disabled 只列停用标题。",
+         {"kind": ITEM_KIND, "offset": {"type": "integer", "minimum": 0}, "ended": {"type": "boolean"},
+          "disabled": {"type": "boolean"}}, ["kind"]),
+    tool("propose_batch", "一次提交多项跨类别审批。每步 kind、operation、ids、changes。同改可用多个 ID。"
+         "创建每条一步，不传 ids；其余操作须先 read_records。合并每组一步，首项保留，changes 填合并后的标题和完整正文。"
+         "记忆和目标用 body，提醒用 instruction 和 when，目标下一步用 next_step。删除或取消不传 changes，hide 只移出已结束提醒。",
+         {"steps": array_rule(STEP, 80)}, ["steps"]),
     tool("check_updates", "调用当前简报 Skill，检查本机关注事项与已订阅的英文官方 RSS，返回真实条目、来源、发布时间和检查时间。", {}, []),
     tool("get_campus_overview", "读取用户已登录的南科大校园平台首页。默认读取 Blackboard；只有用户明确要求教学管理与服务平台时才传入 service=tis。返回页面标题、可见文本和站内链接。仅在用户询问课表、课程或校园平台消息时调用。会话未登录或过期时如实说明。", {"service": {"type": "string", "enum": ["bb", "tis"]}}, []),
     tool("get_campus_dashboard", "分页读取 Blackboard 公告和未来 90 天截止事项。默认各取 20 条，total 为完整数量；需要更多时继续使用返回的 next_offset。作业和考试归入截止事项，附件正文未解析。", {"message_offset": {"type": "integer", "minimum": 0}, "deadline_offset": {"type": "integer", "minimum": 0}}, []),
@@ -301,6 +315,7 @@ class Agent:
     def __init__(self, gateway):
         self.g = gateway
         self.proposals = []
+        self.planner = RecordPlanner()
 
     def pending_campus_reminder(self, job):
         if job["kind"] != "chat" or not job["session_id"]:
@@ -1175,7 +1190,7 @@ class Agent:
         for key, value in arguments.items():
             validate_tool_value(value, schema['properties'][key])
         previous = self.g.db.one("SELECT * FROM tool_calls WHERE job_id=? AND name=? AND arguments=? AND json_extract(result,'$.error') IS NULL", (job["id"], name, packed(arguments)))
-        if previous:
+        if previous and name not in {'read_records', 'propose_batch'}:
             result = json.loads(previous["result"])
             if name == "propose_export":
                 self.proposals.append(arguments)
@@ -1185,7 +1200,11 @@ class Agent:
             return result
         status = '正在核对记录和修改提案' if name in EDIT_TOOLS else {"query_tis": "正在查询 TIS 教学数据", "list_tis_semesters": "正在读取 TIS 学期", "configure_tis_monitor": "正在处理 TIS 变更提醒", "check_updates": "正在检查关注事项", "get_campus_overview": "正在读取校园平台", "get_campus_dashboard": "正在整理校园看板", "schedule_campus_deadline": "正在根据校园截止事项安排提醒", "schedule_campus_deadlines": "正在创建校园 DDL 提醒", "configure_campus_monitor": "正在处理校园自动检查", "read_campus_page": "正在读取校园页面", "remember": "正在保存记忆", "create_goal": "正在保存目标", "search_conversations": "正在按标题找回话题", "unarchive_conversation": "正在解封话题", "schedule_task": "正在安排提醒", "propose_export": "正在准备待审批文档"}[name]
         await self.g.emit(job["id"], "status", {"message": status})
-        if name in {"query_tis", "list_tis_semesters", "configure_tis_monitor"}:
+        if name == 'read_records':
+            result = self.planner.read(self.g, job, config, **arguments)
+        elif name == 'propose_batch':
+            return {'status': 'pending_approval', 'receipt': self.planner.propose(self.g, job, arguments['steps'])}
+        elif name in {"query_tis", "list_tis_semesters", "configure_tis_monitor"}:
             try:
                 if name == "query_tis":
                     result = await self.g.tis.query(arguments["area"], arguments.get("semester"), arguments.get("refresh", False), arguments.get("offset", 0))
@@ -1245,9 +1264,12 @@ class Agent:
         elif name == "schedule_campus_deadlines":
             if not arguments["deadline_ids"]:
                 raise ValueError("请选择至少一项校园截止事项。")
-            if (job['kind'] != 'chat' or job['task_id'] or
-                    not re.fullmatch(r'(?:确认|同意|可以|好的?|就按这个方案|按这个方案)(?:按这个方案)?(?:创建(?:提醒|站内提醒)?)?[。！! ]*', job['input'].strip())):
+            direct = re.fullmatch(r'(?:确认|同意|可以|好的?|就按这个方案|按这个方案)(?:按这个方案)?(?:创建(?:提醒|站内提醒)?)?[。！! ]*', job['input'].strip())
+            pending = self.pending_campus_reminder(job)
+            if job['kind'] != 'chat' or job['task_id'] or (not direct and not pending):
                 raise ValueError("请先让用户确认本轮校园提醒方案。")
+            if pending and not set(arguments["deadline_ids"]) <= {row.get("id") for row in pending["deadlines"]}:
+                raise ValueError("请重新核对上一轮校园方案的范围。")
             try:
                 dashboard = await self.g.campus.dashboard()
             except CampusError as error:
@@ -1270,6 +1292,14 @@ class Agent:
                 if next_due <= self.g.clock():
                     raise ValueError(f"校园截止事项「{deadline['title']}」距离现在不足指定提前时间。")
                 prepared.append((deadline, next_due))
+            if not direct:
+                items = [{
+                    "title": f"{deadline.get('course') + '：' if deadline.get('course') else ''}{deadline['title']}"[:300],
+                    "instruction": f"提醒我处理校园截止事项：{deadline['title']}",
+                    "when": f"next_due={next_due}",
+                } for deadline, next_due in prepared]
+                actions = self.g.propose_batches(job["id"], [("reminder", "create", items)])
+                return {"status": "pending_approval", "receipt": f"已提交 {len(items)} 条校园提醒，共 {len(actions)} 张审批卡。批准后才创建。"}
             with self.g.db.transaction() as conn:
                 saved = conn.execute("SELECT result FROM tool_calls WHERE job_id=? AND name=? "
                                      "AND json_extract(result,'$.schedules') IS NOT NULL", (job['id'], name)).fetchone()
@@ -1459,6 +1489,8 @@ class Agent:
         if previous_action:
             return '这项修改已有审批记录，请查看本轮下方的审批卡。'
         intent = unquoted(job['input'])
+        planning = (job['kind'] == 'chat' and not job['task_id'] and not job['trigger_key'].startswith('idea-start:')
+                    and bool(self.g.settings.api_key(config)))
         if job['kind'] == 'chat' and EXPORT_CONFIRMATION.fullmatch(intent.strip()):
             _, prior = self.previous_chat_turn(job)
             if prior and self.g.db.one("SELECT id FROM actions WHERE job_id=? AND kind=? AND target LIKE 'batch:%'",
@@ -1466,14 +1498,14 @@ class Agent:
                 return '请在批量审批卡或审核请求中查看状态并作决定。文字确认不会重复执行。'
         allow_write = not (DEFERRED.search(intent.replace('分别', '')) or EXPLICIT_WEB_SEARCH.match(intent)
                            or re.search(r'[?？]|先别|举例|模拟', intent))
-        if not EXPLICIT_WEB_SEARCH.match(intent) and not pending_edit:
+        if not planning and not EXPLICIT_WEB_SEARCH.match(intent) and not pending_edit:
             try:
                 inventory = await inventory_reply(self, job, config, intent, allow_write)
             except (ValueError, OverflowError) as error:
                 return f'整批未执行。{error}'
             if inventory is not None:
                 return inventory
-        if allow_write:
+        if allow_write and (not planning or pending_edit or group_scope(intent, 'reminder') == 'recent_campus'):
             batch = await batch_reply(self, job, config, intent, pending_edit)
             if batch is not None:
                 return batch
@@ -1485,7 +1517,7 @@ class Agent:
                     return self.edit_reply(await self.call_tool(job, config, 'choose_edit_target', {'id': candidate['id']}))
                 except ValueError as error:
                     return str(error)
-        if job['kind'] == 'chat' and not job['task_id'] and cancel_tool(job['input']) == 'cancel_tracking':
+        if not planning and job['kind'] == 'chat' and not job['task_id'] and cancel_tool(job['input']) == 'cancel_tracking':
             try:
                 cancelled = await self.call_tool(job, config, 'cancel_tracking', {})
                 if cancelled['status'] != 'no_match':
@@ -1500,7 +1532,7 @@ class Agent:
         if draft := self.confirmed_goal_draft(job):
             result = await self.call_tool(job, config, 'create_goal', draft)
             return f"已保存目标「{result['payload']['title']}」。"
-        if job['kind'] == 'chat' and not job['task_id'] and (edit := self.step_edit_request(job)):
+        if not planning and job['kind'] == 'chat' and not job['task_id'] and (edit := self.step_edit_request(job)):
             try:
                 result = await self.call_tool(job, config, 'update_goal', {'next_step': edit[1]})
             except ValueError as error:
@@ -1541,7 +1573,7 @@ class Agent:
             "普通回复不展示内部哈希、调用 ID 和 Unix 时间；时间用用户可读的当地日期表示。"
             "不要在普通回复复述内部字段名和枚举值。公开来源的 published_at 是发布时间，checked_at 是本次读取时间。"
             "目标分类只帮助开始讨论，必须等用户明确要求保存才调用 create_goal。解封必须调用真实工具，重名先澄清。"
-            "修改已有目标或提醒时，先用 find_edit_targets 实际查询。尽量用用户对原对象的短称、部分内容、所选引用和会话含义定位。"
+            "单项编辑用 find_edit_targets 查询；多项、跨类别和整理用 read_records。结合短称、所选引用和会话含义定位。"
             "改记录只依据最新一条用户消息，历史指令只用于理解指代。别把新标题、新内容或新时间当旧对象查询条件。多个合理候选都要提交；没有合理匹配时提交空的 candidate_ids。不要向用户索要 ID 或完整标题。"
             "缺少新值时询问。新值清楚时用 propose_item_edit 创建审批。目标标题用 title，描述用 body；提醒标题用 title，提醒正文用 instruction，新时间用 when，同时改多个字段可一起传。"
             "保留用户未指定修改的字段，禁止因为新标题含时间或‘完成’而修改状态。闲聊、讨论和条件假设不提交审批。"
@@ -1656,7 +1688,7 @@ class Agent:
         required_tools.intersection_update(entry['name'] for entry in available_tools)
         if 'propose_item_edit' in required_tools or pending_edit:
             system += '\n本轮用户原话：' + packed(job['input']) + '。只处理本轮；查询和提案前再次核对原对象、字段和新值。'
-        if timing_error and not required_tools and job['kind'] in {'chat', 'draft'}:
+        if timing_error and not planning and not required_tools and job['kind'] in {'chat', 'draft'}:
             return timing_error
         confirmed_export = self.confirmed_export_offer(job)
         if confirmed_export:
@@ -1667,7 +1699,9 @@ class Agent:
                 "使用已有资料调用 propose_export，填写完整正文，保留原有来源及核对范围。"
                 "本轮只准备审批提案，使用已有资料，无需再次询问或搜索。"
             )
-        mixed_search = bool(required_tools - {"web_search"} or pending_edit or goal_draft_mode
+        if planning and not confirmed_export:
+            system += INSTRUCTION
+        mixed_search = bool((planning and not explicit_search) or required_tools - {"web_search"} or pending_edit or goal_draft_mode
                             or LOCAL_CHAT_ACTION.search(unquoted(job["input"]))
                             or CAMPUS_CHAT_ACTION.search(unquoted(job["input"]))
                             or pending_campus)
@@ -1748,6 +1782,8 @@ class Agent:
             returns = []
             for call in sorted(calls, key=lambda call: call["name"] != "web_search"):
                 try:
+                    if len(calls) != 1 and any(entry['name'] == 'propose_batch' for entry in calls):
+                        raise ValueError('先查询，再单独调用一次 propose_batch 提交所有步骤。')
                     if confirmed_export and call["name"] != "propose_export":
                         raise ValueError("本轮仅可准备导出提案。")
                     if call['name'] in EDIT_TOOLS and not any(entry['name'] == call['name'] for entry in available_tools):
@@ -1757,6 +1793,8 @@ class Agent:
                             raise ValueError("请将公开网页搜索作为独立请求，或检查搜索设置")
                         searched = True
                     value = await self.call_tool(job, config, call["name"], call["input"])
+                    if call["name"] in {"propose_batch", "schedule_campus_deadlines"} and value.get("receipt"):
+                        return "\n\n".join(filter(None, [value["receipt"], search_note]))
                     if confirmed_export:
                         break
                     if call["name"] in {"get_campus_dashboard", "read_campus_page", "query_tis"}:

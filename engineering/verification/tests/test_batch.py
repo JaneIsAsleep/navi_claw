@@ -43,6 +43,94 @@ def decide(gateway, action, decision='approve'):
     return gateway.require('actions', action['id'])['status']
 
 
+class PlanningModel:
+    def __init__(self, *turns):
+        self.turns = iter(turns)
+        self.calls = []
+
+    async def chat(self, **request):
+        self.calls.append(request)
+        assert not request["config"].get("native_search_request")
+        assert {"read_records", "propose_batch"} <= {entry["name"] for entry in request["tools"]}
+        turn = next(self.turns)
+        if isinstance(turn, str):
+            return Reply([{"type": "text", "text": turn}])
+        return Reply([{"type": "tool_use", "name": name, "input": args, "id": uid()} for name, args in turn])
+
+
+async def test_planner_understands_followup_and_can_rewrite_survivor(gateway):
+    gateway.settings.update({"api_key": "synthetic"})
+    rows = [gateway.record("memory", {"title": title, "body": title, "enabled": True})
+            for title in ("周五晚上去健身房", "周四晚上去健身房", "每周三晚上固定去健身房")]
+    read = [("read_records", {"kind": "memory"})]
+    merged = {"title": "健身安排", "body": "周三晚上固定健身，另有周四和周五晚上的安排。"}
+    step = {"operation": "merge", "kind": "memory", "ids": [row["id"] for row in rows], "changes": merged}
+    gateway.model = PlanningModel(read, "找到三条健身安排。", read, [("propose_batch", {"steps": [step]})])
+    first, action = await ask(gateway, "整理重复项和可合并项")
+    assert not action
+    second, action = await ask(gateway, "能帮我合并这三条去健身房的记忆吗？", first["session_id"])
+    assert "找到三条健身安排" in packed(gateway.model.calls[2]["messages"])
+    assert "审批" in second["result"] and merged["body"] in action_details(action)
+    assert len(gateway.snapshot()["records"]) == 3
+    assert decide(gateway, action) == "delivered"
+    records = gateway.snapshot()["records"]
+    assert len(records) == 1 and records[0]["payload"]["body"] == merged["body"]
+    assert records[0]["payload"]["title"] == merged["title"]
+
+
+async def test_multi_kind_planning_and_independent_rejection(gateway):
+    gateway.settings.update({"api_key": "synthetic"})
+    goal = gateway.record("goal", {"title": "健身", "state": "active"})
+    memory = gateway.record("memory", {"title": "旧计划", "body": "已过期", "enabled": True})
+    steps = [
+        {"kind": "goal", "operation": "update", "ids": [goal["id"]], "changes": {"next_step": "慢跑"}},
+        {"kind": "memory", "operation": "delete", "ids": [memory["id"]]},
+        {"kind": "reminder", "operation": "create", "changes": {"title": "慢跑", "when": "明天晚上八点"}},
+    ]
+    gateway.model = PlanningModel([("read_records", {"kind": kind}) for kind in ("goal", "memory")],
+                                  [("propose_batch", {"steps": steps})])
+    job, _ = await ask(gateway, "把健身的下一步改成慢跑，旧计划忘掉，明晚八点叫我去跑步。")
+    actions = gateway.db.all("SELECT * FROM actions WHERE job_id=? ORDER BY rowid", (job["id"],))
+    assert len(actions) == 3
+    assert decide(gateway, actions[0]) == "delivered"
+    decide(gateway, actions[1], "reject")
+    assert decide(gateway, actions[2]) == "delivered"
+    assert gateway.require("records", memory["id"])
+
+
+async def test_plan_rejects_unseen_and_changed_targets(gateway):
+    row = gateway.record("memory", {"title": "旧计划", "body": "旧", "enabled": True})
+    job = gateway.chat("整理旧计划")
+    agent = Agent(gateway)
+    plan = {"steps": [{"kind": "memory", "operation": "delete", "ids": [row["id"]]}]}
+    for changed in (False, True):
+        if changed:
+            await agent.call_tool(job, gateway.job_config(), "read_records", {"kind": "memory"})
+            gateway.record("memory", {**row["payload"], "body": "新"}, row["id"])
+        with pytest.raises(ValueError, match="未读取或已变化"):
+            await agent.call_tool(job, gateway.job_config(), "propose_batch", plan)
+    assert not gateway.snapshot()["actions"]
+
+
+async def test_campus_conversational_confirmation_requires_review(gateway, monkeypatch):
+    deadline = {"id": "test-1", "title": "课程作业", "due_at": gateway.clock() + 7200}
+
+    async def dashboard():
+        return {"deadlines": [deadline]}
+
+    monkeypatch.setattr(gateway.campus, "dashboard", dashboard)
+    agent = Agent(gateway)
+    monkeypatch.setattr(agent, "pending_campus_reminder", lambda job: {"deadlines": [deadline]})
+    job = gateway.chat("行，麻烦你照刚才的安排来吧")
+    result = await agent.call_tool(job, gateway.job_config(), "schedule_campus_deadlines", {
+        "deadline_ids": ["test-1"], "remind_before_minutes": 60,
+    })
+    assert result["status"] == "pending_approval"
+    assert not gateway.snapshot()["schedules"]
+    action = gateway.db.one("SELECT * FROM actions WHERE job_id=?", (job["id"],))
+    assert json.loads(action["body"])["items"][0]["changes"]["next_due"] == deadline["due_at"] - 3600
+
+
 def reminder(gateway, title, session=None):
     return gateway.schedule({'title': title, 'instruction': title, 'kind': 'once', 'session_id': session,
                              'next_due': gateway.clock() + 3600})
@@ -293,17 +381,21 @@ async def test_cleanup_duplicate_does_not_delete_last_copy(gateway):
 async def test_semantic_grouping_does_not_consult_disabled_memory(gateway):
     class GroupModel:
         async def chat(self, **request):
-            assert not request['tools'] and not request['config'].get('native_search_request')
-            data = request['messages'][0]['content']
-            assert '早起' in data and '作息' in data and '不参与' not in data
-            return Reply([{'type': 'text', 'text': '{"groups":[[1,2]]}'}], 100, 20)
+            assert not request['config'].get('native_search_request')
+            assert '不参与' not in request['system'] + packed(request['messages'])
+            if len(request['messages']) == 1:
+                return Reply([{'type': 'tool_use', 'id': 'read', 'name': 'read_records', 'input': {'kind': 'memory'}}])
+            rows = json.loads(request['messages'][-1]['content'][0]['content'])['items']
+            assert {row['title'] for row in rows} == {'早起', '作息'}
+            return Reply([{'type': 'tool_use', 'id': 'plan', 'name': 'propose_batch', 'input': {'steps': [
+                {'kind': 'memory', 'operation': 'merge', 'ids': [row['id'] for row in rows]}]}}])
 
     gateway.settings.update({'api_key': 'synthetic'})
     gateway.model = GroupModel()
     for title in ('早起', '作息', '不参与'):
         gateway.record('memory', {'title': title, 'body': '七点起床', 'enabled': title != '不参与'})
     job, action = await ask(gateway, '自行整理相似的记忆')
-    assert action and '语义' in job['result']
+    assert action and '审批' in job['result']
     assert decide(gateway, action) == 'delivered'
     assert len(gateway.snapshot()['records']) == 2
 

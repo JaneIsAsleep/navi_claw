@@ -208,7 +208,8 @@ async def test_short_reply_to_export_offer_with_native_search_enabled(tmp_path, 
             native = bool(request["config"].get("native_search_request"))
             self.calls.append(native)
             if decision == "unrelated":
-                assert native
+                assert not native
+                assert any(tool["name"] == "read_records" for tool in request["tools"])
                 return Reply([{"type": "text", "text": "好的。"}])
             assert not native
             assert [tool["name"] for tool in request["tools"]] == ["propose_export"]
@@ -240,7 +241,7 @@ async def test_short_reply_to_export_offer_with_native_search_enabled(tmp_path, 
     assert not (tmp_path / "exports").exists()
     assert not gateway.db.all("SELECT * FROM outbox")
     if decision == "unrelated":
-        assert model.calls == [True] and not actions
+        assert model.calls == [False] and not actions
         return
     if decision == "missing_tool":
         assert model.calls == [False, False] and not actions
